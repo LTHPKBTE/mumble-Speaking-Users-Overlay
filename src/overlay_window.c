@@ -1520,7 +1520,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             if (ImGui::Checkbox(LOC("允许危险透明度", "Allow risky opacity"), &g_config.dangerous_alpha_allowed)) settings_changed = true;
             if (any_low && !g_config.dangerous_alpha_allowed) {
                 ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f),
-                    LOC("文字透明度不低于 0.2。\n勾选后可调低。", "Text opacity capped at 0.2.\nCheck to allow lower values."));
+                    LOC("文字透明度不低于 0.2。\n勾选后可调低。", "Text opacity has a minimum of 0.2.\nCheck to allow lower values."));
             }
 
             ImGui::Separator();
@@ -1857,13 +1857,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 if (g_config.vsync_enabled) {
                     ImGui::SameLine();
                     ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f),
-                        LOC("部分系统上VSync可能导致高CPU占用",
-                            "VSync may cause high CPU usage on some systems"));
+                        LOC("部分系统上，开启垂直同步可能导致高 CPU 占用。",
+                            "On some systems, VSync may cause high CPU usage."));
                 }
                 if (g_was_legacy_upgrade) {
                     ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f),
                         LOC("已从旧版配置升级，垂直同步已自动关闭。如需开启请手动勾选。",
-                            "Upgraded from an older config — VSync was turned off. Re-enable above if needed."));
+                            "VSync was turned off after upgrading from an older config. Re-enable it above if needed."));
                 }
 
                 /* Auto-detect monitor refresh rate */
@@ -1906,8 +1906,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 };
 
                 ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                    LOC("优先级: 设置面板 > 可点击 > 穿透。范围 15-400。",
-                        "Priority: Settings panel > Clickable > Passthrough. Range 15-400."));
+                    LOC("优先级：打开设置时 FPS > 可点击时 FPS > 点击穿透时 FPS。范围 15-400。",
+                        "Priority: Settings FPS > Clickable FPS > Passthrough FPS. Range 15-400."));
 
                 if (!g_config.vsync_enabled) {
                     bool auto_locked = g_config.auto_detect_refresh;
@@ -1918,12 +1918,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
                     if (auto_locked) {
                         ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                            LOC("可点击/设置 FPS 由显示器刷新率自动决定。",
-                                "Clickable/Settings FPS auto-set from monitor refresh rate."));
+                            LOC("可点击时 FPS 和打开设置时 FPS 已自动设为显示器刷新率。",
+                                "Clickable FPS and Settings FPS are set automatically from the monitor refresh rate."));
                     }
                 } else {
                     ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                        LOC("垂直同步启用时，上述帧率设置无效。",
+                        LOC("开启垂直同步时，上述帧率设置无效。",
                             "When VSync is enabled, the FPS settings above have no effect."));
                 }
             }
