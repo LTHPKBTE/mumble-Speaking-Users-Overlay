@@ -86,26 +86,25 @@ static int overlay_poll_speakers(void *userdata,
                                  int max_count) {
     (void)userdata;
 
-    speaking_user_t buffer[64];
+    speaking_user_t buffer[OVERLAY_MAX_POLL_USERS];
     /* Use const pointer to avoid copying the entire config struct every frame */
     const overlay_config_t *cfg = overlay_window_get_config_ptr();
     int count;
 
+    su_visible_mode_t mode;
     if (cfg->show_all_users) {
-        /* Always show all known users — never prune.
-         * Use a very large timeout so passive entries aren't freed. */
-        int huge_timeout = 86400 * 365; /* 1 year */
-        count = speaking_users_get_all(buffer, 64, huge_timeout);
+        mode = SU_MODE_ALL;
     } else if (cfg->show_recent_speakers) {
-        /* Show recently speaking users with configured timeout. */
-        int timeout = cfg->idle_timeout_seconds;
-        if (timeout < 1) timeout = 30;
-        count = speaking_users_get_all(buffer, 64, timeout);
+        mode = SU_MODE_RECENT;
     } else {
-        /* Only show actively speaking users. Use a reasonable
-         * cleanup timeout to purge stale passive entries. */
-        count = speaking_users_get_active(buffer, 64, 60);
+        mode = SU_MODE_ACTIVE_ONLY;
     }
+    int timeout = cfg->idle_timeout_seconds;
+    if (timeout < 1) timeout = 30;
+
+    /* Query only: visibility rules and timeouts never delete user records. */
+    count = speaking_users_get_visible(buffer, OVERLAY_MAX_POLL_USERS, mode,
+                                       (uint64_t)GetTickCount64(), timeout);
 
     if (count > max_count) count = max_count;
 
@@ -173,7 +172,7 @@ mumble_error_t mumble_init(mumble_plugin_id_t id) {
                 if (uerr == MUMBLE_STATUS_OK && users != NULL) {
                     for (size_t i = 0; i < user_count; i++) {
                         const char *name = fetch_user_name(existing_conn, users[i], name_buf, sizeof(name_buf));
-                        speaking_users_upsert(users[i], name, SU_PASSIVE);
+                        speaking_users_upsert(users[i], name, SU_PASSIVE, (uint64_t)GetTickCount64());
                     }
                     sync_all_user_channels(existing_conn, users, user_count);
                     g_api.freeMemory(g_plugin_id, users);
@@ -316,7 +315,7 @@ void mumble_onServerSynchronized(mumble_connection_t connection) {
         if (err == MUMBLE_STATUS_OK && users != NULL) {
             for (size_t i = 0; i < user_count; i++) {
                 const char *name = fetch_user_name(connection, users[i], name_buf, sizeof(name_buf));
-                speaking_users_upsert(users[i], name, SU_PASSIVE);
+                speaking_users_upsert(users[i], name, SU_PASSIVE, (uint64_t)GetTickCount64());
             }
             sync_all_user_channels(connection, users, user_count);
             g_api.freeMemory(g_plugin_id, users);
@@ -355,7 +354,7 @@ void mumble_onUserTalkingStateChanged(mumble_connection_t connection,
         default:                     st = SU_PASSIVE;      break;
     }
 
-    speaking_users_upsert(userID, name, st);
+    speaking_users_upsert(userID, name, st, (uint64_t)GetTickCount64());
 }
 
 void mumble_onUserAdded(mumble_connection_t connection, mumble_userid_t userID) {
@@ -363,7 +362,7 @@ void mumble_onUserAdded(mumble_connection_t connection, mumble_userid_t userID) 
     char name_buf[128];
     const char *name = fetch_user_name(connection, userID, name_buf, sizeof(name_buf));
     if (name != NULL && name[0] != '\0') {
-        speaking_users_upsert(userID, name, SU_PASSIVE);
+        speaking_users_upsert(userID, name, SU_PASSIVE, (uint64_t)GetTickCount64());
     }
     /* Also track which channel they're in */
     sync_user_channel(connection, userID);

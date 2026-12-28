@@ -73,6 +73,34 @@ static void detect_system_language(void) {
 
 #define LOC(chinese, english)  (g_lang_is_chinese ? (chinese) : (english))
 
+/* Shared UI strings. Keeping one definition per label means wording changes
+ * happen in one place and the renderer/layout code reuse the same string. */
+static const char *ui_text_title(void) {
+    return LOC("说话列表", "Speaking Users");
+}
+
+static const char *ui_text_settings(void) {
+    return LOC("设置", "Settings");
+}
+
+static const char *ui_text_nobody(void) {
+    return LOC("当前没人说话...", "Nobody is speaking...");
+}
+
+static const char *ui_text_status(int state) {
+    switch (state) {
+        case 1: return LOC("说话", "Talking");
+        case 2: return LOC("密语", "Whisper");
+        case 3: return LOC("喊话", "Shout");
+        case 4: return LOC("静音说话", "Muted");
+        default: return LOC("空闲", "Idle");
+    }
+}
+
+static const char *ui_text_more(void) {
+    return LOC("--- 更多 ---", "--- More ---");
+}
+
 /* ========================================================================
  * Internal state
  * ======================================================================== */
@@ -105,8 +133,6 @@ static bool   g_last_topmost     = true;    /* last always_on_top for viewport m
 static double  g_last_mouse_activity_time = 0.0; /* ImGui::GetTime() of last hover/scroll */
 static bool    g_scrolled_by_user         = false; /* user manually scrolled */
 static float   g_last_scroll_y            = 0.0f;  /* last known scroll position */
-static uint32_t g_user_timestamps[64];      /* ordered user IDs by speaking recency */
-static int     g_user_timestamp_count     = 0;
 
 /* ---- Drag state (smooth window dragging) ---- */
 static bool    g_drag_active  = false;
@@ -909,54 +935,17 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
     }
 
     /* ---- Poll the speaker list even when the main window is hidden. ---- */
-    uint32_t user_ids[64];
-    char     names[64][128];
-    int      states[64];
-    int user_count = poll ? poll(userdata, user_ids, names, states, 64) : 0;
+    uint32_t user_ids[OVERLAY_MAX_POLL_USERS];
+    char     names[OVERLAY_MAX_POLL_USERS][128];
+    int      states[OVERLAY_MAX_POLL_USERS];
+    int user_count = poll ? poll(userdata, user_ids, names, states, OVERLAY_MAX_POLL_USERS) : 0;
+    if (user_count < 0) user_count = 0;
+    if (user_count > OVERLAY_MAX_POLL_USERS) user_count = OVERLAY_MAX_POLL_USERS;
     PROF_TICK();
 
-    {
-        double now = ImGui::GetTime();
-        for (int i = 0; i < user_count; i++) {
-            int found = -1;
-            for (int j = 0; j < g_user_timestamp_count; j++) {
-                if (g_user_timestamps[j] == user_ids[i]) { found = j; break; }
-            }
-            if (found < 0) {
-                if (g_user_timestamp_count < 64) {
-                    g_user_timestamps[g_user_timestamp_count++] = user_ids[i];
-                    found = g_user_timestamp_count - 1;
-                }
-            }
-            if (found > 0) {
-                uint32_t tmp = g_user_timestamps[found];
-                memmove(&g_user_timestamps[1], &g_user_timestamps[0],
-                        (size_t)found * sizeof(uint32_t));
-                g_user_timestamps[0] = tmp;
-            }
-        }
-    }
-
-    int  display_idx[64];
-    int  display_count = 0;
-    {
-        bool used[64] = {false};
-        for (int t = 0; t < g_user_timestamp_count && display_count < user_count; t++) {
-            for (int i = 0; i < user_count; i++) {
-                if (!used[i] && user_ids[i] == g_user_timestamps[t]) {
-                    used[i] = true;
-                    display_idx[display_count++] = i;
-                    break;
-                }
-            }
-        }
-        for (int i = 0; i < user_count && display_count < user_count; i++) {
-            if (!used[i]) {
-                used[i] = true;
-                display_idx[display_count++] = i;
-            }
-        }
-    }
+    /* The registry already returns rows in display order (active speakers first,
+     * most recently started speech first). Keep that order verbatim. */
+    int display_count = user_count;
 
     /* ---- Auto-show logic ---- */
     if (g_window_hidden && !g_user_hid_window && user_count > 0) {
@@ -1037,19 +1026,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         ImGui::PushStyleColor(ImGuiCol_Text, base_text_col); pushed_colors++;
 
         float max_w = 0.0f;
-        for (int di = 0; di < display_count; di++) {
-            int i = display_idx[di];
+        for (int i = 0; i < display_count; i++) {
             char text_buf[256];
             snprintf(text_buf, sizeof(text_buf), "  \xe2\x97\x8f  %s  ", names[i]);
             float w = ImGui::CalcTextSize(text_buf).x;
 
-            const char *status_text;
-            switch (states[i]) {
-                case 1: status_text = LOC("说话", "Talking"); break;
-                case 2: status_text = LOC("密语", "Whisper"); break;
-                case 3: status_text = LOC("喊话", "Shout"); break;
-                default: status_text = LOC("空闲", "Idle"); break;
-            }
+            const char *status_text = ui_text_status(states[i]);
             float st_w = ImGui::CalcTextSize(status_text).x;
             float row_w = w + st_w + 30.0f; 
             if (row_w > max_w) max_w = row_w;
@@ -1057,8 +1039,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
         float top_bar_w = 0.0f;
         if (!g_config.mouse_passthrough) {
-            top_bar_w = ImGui::CalcTextSize(LOC("说话列表", "Speaking Users")).x 
-                      + ImGui::CalcTextSize(LOC("设置", "Settings")).x 
+            top_bar_w = ImGui::CalcTextSize(ui_text_title()).x
+                      + ImGui::CalcTextSize(ui_text_settings()).x
                       + ImGui::CalcTextSize("X").x + 40.0f;
         }
         if (max_w < top_bar_w) max_w = top_bar_w;
@@ -1068,8 +1050,9 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             max_w += ImGui::GetStyle().ScrollbarSize + 10.0f; 
         }
 
+        const float list_text_indent = ImGui::CalcTextSize("  ").x;
         if (user_count == 0) {
-            float empty_w = ImGui::CalcTextSize(LOC("  当前没人说话...", "  Nobody is speaking...")).x + 20.0f;
+            float empty_w = ImGui::CalcTextSize(ui_text_nobody()).x + list_text_indent + 20.0f;
             if (max_w < empty_w) max_w = empty_w;
         }
 
@@ -1078,9 +1061,9 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
 
             ImVec2 title_pos = ImGui::GetCursorScreenPos();
-            ImGui::TextColored(with_text_alpha(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), LOC("说话列表", "Speaking Users"));
+            ImGui::TextColored(with_text_alpha(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), "%s", ui_text_title());
 
-            float btn_w = ImGui::CalcTextSize(LOC("设置", "Settings")).x + 12.0f;
+            float btn_w = ImGui::CalcTextSize(ui_text_settings()).x + 12.0f;
             float close_w = ImGui::CalcTextSize("X").x + 12.0f;
             float btn_area = btn_w + 4.0f + close_w;
 
@@ -1092,7 +1075,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             if (btn_target_x < cx) btn_target_x = cx;
             ImGui::SetCursorPosX(btn_target_x);
 
-            if (ImGui::SmallButton(LOC("设置", "Settings"))) {
+            if (ImGui::SmallButton(ui_text_settings())) {
                 g_settings_open = !g_settings_open;
             }
             if (ImGui::IsItemHovered()) is_interactive_hovered = true;
@@ -1126,7 +1109,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         }
 
         if (user_count == 0) {
-            ImGui::TextColored(with_text_alpha(ImVec4(0.45f, 0.45f, 0.45f, 1.0f)), LOC("  当前没人说话...", "  Nobody is speaking..."));
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + list_text_indent);
+            ImGui::TextColored(with_text_alpha(ImVec4(0.45f, 0.45f, 0.45f, 1.0f)), "%s", ui_text_nobody());
         } else {
             int pinned_count = (display_count < max_vis) ? display_count : max_vis;
             // Add 4px margin to prevent floating-point rounding from forcing a scrollbar unnecessarily
@@ -1156,24 +1140,25 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             }
 
             for (int di = 0; di < display_count; di++) {
-                int i = display_idx[di];
-                bool is_idle = (states[i] == 0 || states[i] == 4);
+                int i = di;
+                bool is_idle = (states[i] == 0);
 
                 /* Filter: skip idle users unless show_all_users or show_recent_speakers */
                 if (is_idle && !g_config.show_all_users && !g_config.show_recent_speakers) continue;
 
                 ImVec4 col;
-                const char *status_text;
                 switch (states[i]) {
-                    case 1: col = ImVec4(0.2f, 1.0f, 0.3f, 1.0f); status_text = LOC("说话", "Talking"); break;
-                    case 2: col = ImVec4(1.0f, 0.9f, 0.2f, 1.0f); status_text = LOC("密语", "Whisper"); break;
-                    case 3: col = ImVec4(1.0f, 0.25f, 0.25f, 1.0f); status_text = LOC("喊话", "Shout"); break;
-                    default: col = ImVec4(0.7f, 0.7f, 0.7f, 1.0f); status_text = LOC("空闲", "Idle"); break;
+                    case 1: col = ImVec4(0.2f, 1.0f, 0.3f, 1.0f); break;
+                    case 2: col = ImVec4(1.0f, 0.9f, 0.2f, 1.0f); break;
+                    case 3: col = ImVec4(1.0f, 0.25f, 0.25f, 1.0f); break;
+                    case 4: col = ImVec4(0.65f, 0.7f, 0.8f, 1.0f); break;
+                    default: col = ImVec4(0.7f, 0.7f, 0.7f, 1.0f); break;
                 }
+                const char *status_text = ui_text_status(states[i]);
 
                 if (di == pinned_count) {
                     ImGui::Separator();
-                    ImGui::TextColored(with_text_alpha(ImVec4(0.4f, 0.4f, 0.4f, 1.0f)), "%s", LOC("---------- 更多 ----------", "--- more ---"));
+                    ImGui::TextColored(with_text_alpha(ImVec4(0.4f, 0.4f, 0.4f, 1.0f)), "%s", ui_text_more());
                 }
 
                 bool is_pinned = (di < pinned_count);
@@ -1287,7 +1272,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
      * Settings panel (rendered independently from main-window visibility)
      * ================================================================ */
     if (g_settings_open) {
-        ImGui::Begin(LOC("设置", "Settings"), &g_settings_open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::Begin(ui_text_settings(), &g_settings_open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
             // Track whether any relevant setting has changed
             bool settings_changed = false;
 
@@ -1348,13 +1333,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 ImGui::Spacing();
                 if (ImGui::Checkbox(LOC("显示刚刚发言的用户", "Show recently speaking users"), &g_config.show_recent_speakers)) settings_changed = true;
                 if (g_config.show_recent_speakers) {
-                    if (ImGui::SliderFloat(LOC("未发言用户透明度", "Idle user opacity"), &g_config.idle_user_alpha, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_None)) settings_changed = true;
+                    if (ImGui::SliderFloat(LOC("空闲用户透明度", "Idle user opacity"), &g_config.idle_user_alpha, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_None)) settings_changed = true;
                     if (g_config.idle_user_alpha < 0.2f && !g_config.dangerous_alpha_allowed) {
                         g_config.idle_user_alpha = 0.2f;
                     }
-                    if (ImGui::SliderInt(LOC("空闲超时(秒)", "Idle timeout(s)"), &g_config.idle_timeout_seconds, 1, 120, "%d", ImGuiSliderFlags_None)) settings_changed = true;
+                    if (ImGui::SliderInt(LOC("空闲超时（秒）", "Idle timeout (s)"), &g_config.idle_timeout_seconds, 1, 120, "%d", ImGuiSliderFlags_None)) settings_changed = true;
                     ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
-                        LOC("超过超时时间的未发言用户将从列表中移除。", "Idle users beyond timeout will be removed from the list."));
+                        LOC("超过超时时间的用户将从当前列表隐藏。", "Idle users past the timeout are hidden from the list."));
                 } else {
                     ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
                         LOC("仅显示正在发言的用户。", "Only show users who are currently speaking."));

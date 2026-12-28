@@ -11,6 +11,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Internal snapshot capacity. This is independent of the 1-64 visible-row
+ * setting: all rows remain scrollable below the pinned "more" separator. */
+#define OVERLAY_MAX_POLL_USERS 1024
+
 /* Result codes for overlay_window_init */
 #define OW_OK         0
 #define OW_ERR_GLFW   1
