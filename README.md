@@ -1,153 +1,89 @@
 # Speaking Users Overlay
 
-Overlay plugin that displays a real-time list of users currently speaking on a Mumble server.
+A Mumble overlay plugin that shows who is currently talking, whispering, shouting, or locally muted on the server.
 
-[>>查看中文说明<<](./README_CN.md)
+[中文说明](./README_CN.md)
 
 ## Features
 
-- Real-time display of talking / whispering / shouting users
-- Adjustable window and text opacity, always-on-top, mouse passthrough
-- Recent speakers first, configurable visible count, idle timeout
-- Auto language detection (English / Chinese)
-- Settings persist across restarts
+- Live speaker list with separate indicators for talking, whispering, shouting, and locally muted speakers
+- Active and recent speakers sorted to the top, with optional idle fade-out and channel filtering
+- Adjustable opacity, UI scale, always-on-top, and mouse passthrough
+- Auto-detects system language (English / Chinese)
+
+## Installation
+
+Only Windows is tested. Download `plugin.dll` from [Releases](https://github.com/LTHPKBTE/mumble-overlay-plugin/releases), or [build from source](#build).
+
+1. Open Mumble and go to `Settings` > `Plugins`.
+2. Click `Install Plugin` and select `plugin.dll`.
+3. Enable `Speaking Users Overlay` in the list.
+
+For manual installation on Windows, copy `plugin.dll` to `%APPDATA%\Mumble\Mumble\Plugins\`.
 
 ## Usage
 
-### Basic Controls
+The overlay opens once connected to a server. Drag the `"Speaking Users"` title to move it, click `Settings` to configure, or click `X` to hide the window.
 
-Once connected to a server, a small overlay window appears showing speaking users.
+### Mouse Passthrough and Hotkeys
 
-| Control | Action |
-|---|---|
-| **Drag the title area ("Speaking Users" text)** | Move the overlay window |
-| **Settings button** | Open settings panel |
-| **X button** (top-right) | Hide the overlay (plugin keeps running) |
+Enabling `Mouse passthrough` hides the title bar and lets clicks pass through to underlying windows.
 
-### Settings Panel
+Global hotkeys (configured in `Settings`):
 
-Click the Settings button to open:
+- `Toggle Passthrough` (default `Ctrl+Shift+P`): turns mouse passthrough off.
+- `Show Window` (default `Ctrl+Shift+H`): restores a window hidden with `X`.
 
-| Setting | Description |
-|---|---|
-| **Window opacity** | Slider to adjust window background opacity (0.0 ~ 1.0). |
-| **Text opacity** | Slider to adjust text and UI element opacity (0.0 ~ 1.0), capped at 0.2 when dangerous mode is off |
-| **Allow risky opacity** | When unchecked, text opacity cannot go below 0.2 |
-| **Scale** | Content scaling factor (1.0x ~ 4.0x). Affects both font size and window dimensions |
-| **Always on top** | Keep window above other windows |
-| **Mouse passthrough** | Let mouse clicks pass through the main overlay window (the settings panel stays interactive) |
-| **Visible speakers** | Number of recent speakers shown at top (1~64) |
-| **Always show all users** | When checked, all known users are always displayed in the list. Hides the "Recently speaking" option below |
-| **Show recently speaking users** | (Only visible when "Always show all users" is off) When checked, recently-speaking users are shown dimmed |
-| **Idle user opacity** | Opacity for non-speaking/recent users (0.0 ~ 1.0). Also capped at 0.2 when dangerous mode is off |
-| **Idle timeout (s)** | Seconds before an idle user is removed from the list (1~120) |
-| **Only show current channel** | When checked, only users in the same channel as you are shown |
-| **Log to Mumble console** | Enable/disable logging of plugin messages to the Mumble console |
-| **Log FPS every 10s** | (Debug) Print current framerate to Mumble log every 10 seconds. Default off |
-| **VSync** | Enable/disable vertical sync. Default off. When enabled, all FPS settings below have no effect |
-| **Auto-detect monitor refresh rate** | Automatically set clickable/settings FPS to your monitor's refresh rate (validated 30-350 Hz). Re-detects on display changes and plugin start. When enabled, the two FPS inputs are locked |
-| **Passthrough FPS** | Target frames per second when mouse passthrough is active (15-400). Default 15 |
-| **Clickable FPS** | Target FPS when the main window is interactive / clickable (15-400). Default 60, or auto-detected refresh rate |
-| **Settings FPS** | Target FPS when the settings panel is open (15-400, highest priority). Default 60, or auto-detected refresh rate |
-| **Toggle Passthrough hotkey** | Click to capture a new key combination for disabling mouse passthrough |
-| **Show Window hotkey** | Click to capture a new key combination for showing a hidden window |
-| **Show Window** (button) | Re-show a hidden window |
-| **Reset Position** (button) | Reset window position and size to defaults |
-| **Reset All Settings** (button) | Reset all settings to factory defaults |
+Bindings require at least one modifier (`Ctrl`, `Alt`, or `Shift`), cannot share the same hotkey, and exclude `Win` and `F12`. To prevent locking yourself out of the overlay, `Mouse passthrough` or hiding via `X` is disabled whenever its corresponding hotkey fails to register.
 
-### Keyboard Shortcuts
+### Speaker List and Settings
 
-Two global hotkeys are configurable in the Settings panel:
+Users are sorted into three groups: active speakers (newest first) -> recently stopped -> never spoken. Locally muted users still count as active while transmitting and are shown as `Muted`.
 
-| Hotkey | Action |
-|---|---|
-| **Toggle Passthrough** | Immediately disable mouse passthrough (escape hatch). Default: `Ctrl+Shift+P` |
-| **Show Window** | Re-show a hidden window. Default: `Ctrl+Shift+H` |
+A few settings with non-obvious behavior:
 
-Click the hotkey button in Settings, then press the desired key combination — modifiers (`Ctrl`/`Shift`/`Alt`/`Win`) are captured automatically.
-
-If a hotkey conflicts with another application, a warning popup appears on first launch so you can change the key combination.
-
-### Mouse Passthrough Behavior
-
-When **Mouse passthrough** is enabled:
-- The main overlay window becomes non-interactive — clicks pass through to windows/game behind it.
-- The title bar and settings button are hidden on the main window (they would be non-clickable anyway).
-- The **Settings panel** remains interactive and unaffected by passthrough, so you can still adjust settings.
-- Use the **Toggle Passthrough** hotkey (default `Ctrl+Shift+P`) to quickly disable passthrough.
+- `Show recently speaking users`, which fades stopped speakers to `Idle user opacity` and hides them after `Idle timeout (s)`.
+- `Allow risky opacity`: unlocks `Text opacity` and `Idle user opacity` below `0.2`.
 
 ### Framerate Control
 
-The plugin uses multiple FPS profiles with priority-based switching and automatic monitor refresh rate detection. For implementation details (high-res timer, GPU driver behaviour), see [Technical Notes](docs/TECHNICAL.md#framerate-control).
+When `VSync` is enabled, FPS limits below are ignored. Otherwise, the cap switches by state in priority order: `Settings FPS` (panel open) > `Clickable FPS` > `Passthrough FPS`.
 
-### Speaker List Behavior
+Enabling `Auto-detect monitor refresh rate` syncs `Clickable FPS` and `Settings FPS` to the current monitor's refresh rate (`30`–`350` Hz). See [Technical Notes](docs/TECHNICAL.md#framerate-control) for timer and driver details.
 
-- Recent speakers first: The list is sorted so the most recently active user is always at the top.
-- Visible limit: Only the most recent N speakers are shown in the top section (default 8, configurable in Settings). Additional speakers appear below a `--- more ---` separator when you scroll down.
-- Scroll is preserved: Scrolling through the list won't reset when new users start or stop speaking.
-- Auto-snap to top: The list automatically scrolls back to the top when:
-  - Mouse passthrough is enabled, or
-  - The mouse has been away from the window for 10+ seconds.
-  Once you manually scroll, auto-snap is suspended until the next idle period.
-- Idle users: With "Always show all users" enabled, all known users are displayed and never removed. With "Show recently speaking users", non-speaking users appear dimmed and are pruned after the configured timeout. When both are off, only actively-speaking users are shown.
-- Channel filter: Enable "Only show current channel" to limit the list to users in the same channel as you.
+## Troubleshooting and Config
 
-### If the Window Is Lost or Off-Screen
+### Opaque Overlay on NVIDIA GPUs
 
-The window cannot be dragged off-screen — edge clamping keeps at least 20% of it visible on your monitor.
+If the overlay renders as a solid rectangle instead of transparent:
 
-If it's hidden:
-- Use **Settings > Show Window** (appears when the window is hidden).
-- Or press the **Show Window** hotkey (default `Ctrl+Shift+H`).
+1. Open `NVIDIA Control Panel` > `Manage 3D settings` > `Program Settings`.
+2. Select `Mumble.exe`.
+3. Set `Vulkan/OpenGL present method` to `Prefer native`.
+4. Restart Mumble completely.
 
-If the window is off-screen or mispositioned, use **Settings > Reset Position** to restore it to the default location.
+### Hidden or Off-Screen Window
 
-All configurable settings are saved to disk immediately when changed in the Settings panel, and also when the plugin shuts down. They are restored automatically on next load. If the config directory doesn't exist, it is created automatically.
+Use the `Show Window` hotkey (default `Ctrl+Shift+H`), or open `Settings` and click `Show Window` / `Reset Position`.
 
-Saved config location:
-- Windows: `%APPDATA%\Mumble\Mumble\SpeakingOverlay.cfg`
-
-### If the Overlay Appears Opaque (NVIDIA GPUs)
-
-On some NVIDIA GPU configurations, the overlay window may render as a solid/opaque rectangle instead of a transparent overlay. If this occurs, try the following steps:
-
-1. Open **NVIDIA Control Panel**.
-2. Go to **Manage 3D settings**.
-3. Open the **Program Settings** tab.
-4. Select the executable of the host application (Mumble.exe).
-5. Find **Vulkan/OpenGL present method**.
-6. Set it to **Prefer native**.
-7. Fully exit and relaunch the application.
-
-## Prebuilt Binary
-
-Prebuilt binaries are available from the [**Releases**](https://github.com/LTHPKBTE/mumble-overlay-plugin/releases) page. Download `plugin.dll` from the latest release and follow the [installation instructions](#4-install-to-mumble) below.
-
-> Prebuilt binaries are provided for convenience. Reviewing the source code and building from source is strongly recommended if you have security concerns.
+Config file path: `%APPDATA%\Mumble\SpeakingOverlay.cfg`.
 
 ## Build
 
-> **Platform support:** Currently only **Windows** is officially supported. Linux and macOS users may try building from source, but the author does not have testing environments for those platforms. Contributions for other platforms are welcome.
-
-### 1. Get Dependencies
+Only Windows has been tested; Linux and macOS may build from source.
 
 ```bash
-# Clone with submodules
-git clone --recurse-submodules https://github.com/YOUR_USER/mumble-overlay-plugin.git
+git clone --recurse-submodules https://github.com/LTHPKBTE/mumble-overlay-plugin.git
 # Or if already cloned:
 git submodule update --init --recursive
-```
 
-### 2. Compile
-
-```bash
 cmake -B build
 cmake --build build
 ```
 
-Output: `build/Release/plugin.dll` (Windows).
+Output on Windows: `build/Release/plugin.dll`.
 
-### 3. Standalone Test (No Mumble Required)
+Standalone test binary (without Mumble):
 
 ```bash
 cmake -B build -DOVERLAY_BUILD_STANDALONE=ON
@@ -155,30 +91,10 @@ cmake --build build
 ./build/overlay_test
 ```
 
-### 4. Install to Mumble
-
-**Using Mumble's plugin manager:**
-1. Open Mumble, go to **Settings > Plugins**. Click **Install Plugin**.
-2. Select the compiled `plugin.dll`.
-3. Enable the plugin in the list.
-
-**Manual install:**
-- Windows: Copy `plugin.dll` to `%APPDATA%\Mumble\Mumble\Plugins\`
-
-**Bundle as .mumble_plugin:** *(not yet functional)*
-```bash
-zip SpeakingUsersOverlay.mumble_plugin plugin.dll manifest.xml
-```
-
-> The installation steps above (**Step 4**) apply to both self-built and prebuilt binaries.
-
-## Architecture
-
-See [Technical Notes](docs/TECHNICAL.md#architecture).
+See [Technical Notes](docs/TECHNICAL.md) for threading, hotkey registration, and GLFW wrapper details.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
 
-The `include/MumblePlugin.h` header is from the Mumble project (BSD-3-Clause).
-Dependencies (submodules) use their own permissive licenses (MIT / zlib).
+`include/MumblePlugin.h` is from Mumble (BSD-3-Clause). Submodule dependencies retain their respective licenses (MIT / zlib).
