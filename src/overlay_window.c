@@ -1190,6 +1190,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                                     | ImGuiWindowFlags_NoCollapse
                                     | ImGuiWindowFlags_NoBringToFrontOnFocus
                                     | ImGuiWindowFlags_NoSavedSettings
+                                    | ImGuiWindowFlags_NoScrollbar
+                                    | ImGuiWindowFlags_NoScrollWithMouse
                                     | ImGuiWindowFlags_AlwaysAutoResize;
 
         if (g_config.mouse_passthrough) {
@@ -1321,7 +1323,14 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             g_last_mouse_activity_time = ImGui::GetTime();
         }
         double idle_seconds = ImGui::GetTime() - g_last_mouse_activity_time;
-        if (g_config.mouse_passthrough || idle_seconds > 10.0) {
+        if (g_config.mouse_passthrough) {
+            /* Passthrough is explicitly documented to stay at the top. Clear the
+             * user-scroll latch here; the idle branch below never runs while it
+             * is set, so otherwise scrolling before enabling passthrough pins the
+             * list at the old offset indefinitely. */
+            g_scrolled_by_user = false;
+            should_snap_to_top = true;
+        } else if (idle_seconds > 10.0) {
             if (!g_scrolled_by_user) should_snap_to_top = true;
         } else {
             g_scrolled_by_user = false;
