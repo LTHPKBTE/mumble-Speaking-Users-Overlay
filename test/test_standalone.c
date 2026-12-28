@@ -68,7 +68,19 @@ int main(void) {
         return 1;
     }
 
-    /* Wait until render thread exits (user closes window) */
+    /* render_thread_start() returns before the new thread has finished window
+     * initialisation. Wait briefly for it to enter the running state instead of
+     * mistaking "not started yet" for "already closed". */
+    DWORD start_tick = GetTickCount();
+    while (!render_thread_is_running() && GetTickCount() - start_tick < 2000) {
+        Sleep(10);
+    }
+    if (!render_thread_is_running()) {
+        fprintf(stderr, "Render thread did not start successfully.\n");
+        return 1;
+    }
+
+    /* Wait until render thread exits (user closes window). */
     while (render_thread_is_running()) {
         Sleep(100);
     }
