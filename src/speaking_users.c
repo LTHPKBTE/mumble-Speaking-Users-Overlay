@@ -1,8 +1,9 @@
 /*
- * speaking_users.c — Implementation of the thread-safe active speaker list.
+ * speaking_users.c — Thread-safe known-user and speaking-history registry.
  *
- * Uses a linked list protected by a mutex / SRWLOCK.
- * Mumble callbacks (main thread) write; render thread reads.
+ * Mumble callbacks (main thread) mutate the linked list under an exclusive
+ * SRW lock. Render-thread queries take the same lock briefly and only copy
+ * sorted snapshots; they never free or reorder stored records.
  */
 
 #include "speaking_users.h"
@@ -18,16 +19,13 @@ static SRWLOCK g_lock;
 
 /* ---- Internal state ---- */
 static speaking_user_t *g_head = NULL;
+static uint64_t g_next_join_seq = 1;
 
-/* ---- Public API ---- */
-
-void speaking_users_init(void) {
-    InitializeSRWLock(&g_lock);
-    g_head = NULL;
+static bool is_active_state(su_talking_state_t state) {
+    return state != SU_PASSIVE;
 }
 
-void speaking_users_destroy(void) {
-    LOCK_ACQ();
+static void free_all_locked(void) {
     speaking_user_t *cur = g_head;
     while (cur != NULL) {
         speaking_user_t *next = cur->next;
@@ -35,19 +33,50 @@ void speaking_users_destroy(void) {
         cur = next;
     }
     g_head = NULL;
+}
+
+/* ---- Public API ---- */
+
+void speaking_users_init(void) {
+    LOCK_INIT();
+    g_head = NULL;
+    g_next_join_seq = 1;
+}
+
+void speaking_users_destroy(void) {
+    LOCK_ACQ();
+    free_all_locked();
     LOCK_REL();
 }
 
-void speaking_users_upsert(uint32_t user_id, const char *name, su_talking_state_t state) {
+void speaking_users_clear(void) {
+    LOCK_ACQ();
+    free_all_locked();
+    g_next_join_seq = 1;
+    LOCK_REL();
+}
+
+void speaking_users_upsert(uint32_t user_id, const char *name, su_talking_state_t state,
+                           uint64_t now_ms) {
     LOCK_ACQ();
     speaking_user_t *cur = g_head;
     while (cur != NULL) {
         if (cur->user_id == user_id) {
-            cur->state = state;
-            cur->last_update = time(NULL);
-            if (name != NULL && name[0] != '\0' && cur->name[0] == '\0') {
+            if (name != NULL && name[0] != '\0') {
                 strncpy(cur->name, name, sizeof(cur->name) - 1);
                 cur->name[sizeof(cur->name) - 1] = '\0';
+            }
+
+            if (state != cur->state) {
+                bool was_active = is_active_state(cur->state);
+                bool now_active = is_active_state(state);
+                if (!was_active && now_active) {
+                    cur->ever_spoke = true;
+                    cur->speech_started_ms = now_ms;
+                } else if (was_active && !now_active) {
+                    cur->last_spoke_ms = now_ms;
+                }
+                cur->state = state;
             }
             LOCK_REL();
             return;
@@ -55,21 +84,23 @@ void speaking_users_upsert(uint32_t user_id, const char *name, su_talking_state_
         cur = cur->next;
     }
 
-    /* New user — prepend */
     speaking_user_t *new_user = (speaking_user_t *)calloc(1, sizeof(speaking_user_t));
     if (new_user == NULL) {
         LOCK_REL();
         return;
     }
-    new_user->user_id = user_id;
-    new_user->state   = state;
+    new_user->user_id    = user_id;
     new_user->channel_id = -1;
-    new_user->last_update = time(NULL);
+    new_user->state      = state;
+    new_user->join_seq   = g_next_join_seq++;
     if (name != NULL) {
         strncpy(new_user->name, name, sizeof(new_user->name) - 1);
         new_user->name[sizeof(new_user->name) - 1] = '\0';
-    } else {
-        new_user->name[0] = '\0';
+    }
+    if (is_active_state(state)) {
+        /* A talking callback may arrive before user-added information. */
+        new_user->ever_spoke = true;
+        new_user->speech_started_ms = now_ms;
     }
     new_user->next = g_head;
     g_head = new_user;
@@ -82,26 +113,25 @@ void speaking_users_set_user_channel(uint32_t user_id, int32_t channel_id) {
     while (cur != NULL) {
         if (cur->user_id == user_id) {
             cur->channel_id = channel_id;
-            cur->last_update = time(NULL);
             LOCK_REL();
             return;
         }
         cur = cur->next;
     }
 
-    /* User not yet tracked — create a placeholder with the channel set */
+    /* Channel events can precede user-added. Keep the placeholder hidden
+     * (empty name) and without any speech history until the name is known. */
     speaking_user_t *new_user = (speaking_user_t *)calloc(1, sizeof(speaking_user_t));
     if (new_user == NULL) {
         LOCK_REL();
         return;
     }
     new_user->user_id    = user_id;
-    new_user->state      = SU_PASSIVE;
     new_user->channel_id = channel_id;
-    new_user->last_update = time(NULL);
-    new_user->name[0]    = '\0';
-    new_user->next = g_head;
-    g_head = new_user;
+    new_user->state      = SU_PASSIVE;
+    new_user->join_seq   = g_next_join_seq++;
+    new_user->next       = g_head;
+    g_head               = new_user;
     LOCK_REL();
 }
 
@@ -126,86 +156,82 @@ void speaking_users_remove(uint32_t user_id) {
     LOCK_REL();
 }
 
-int speaking_users_get_active(speaking_user_t *out_array, int max_count, int timeout_seconds) {
+static bool is_visible(const speaking_user_t *u, su_visible_mode_t mode,
+                       uint64_t now_ms, int idle_timeout_seconds) {
+    if (u->name[0] == '\0') {
+        return false;
+    }
+    if (mode == SU_MODE_ALL) {
+        return true;
+    }
+    if (is_active_state(u->state)) {
+        return true;
+    }
+    if (mode == SU_MODE_ACTIVE_ONLY) {
+        return false;
+    }
+
+    if (!u->ever_spoke || now_ms < u->last_spoke_ms || idle_timeout_seconds < 1) {
+        return false;
+    }
+    uint64_t timeout_ms = (uint64_t)idle_timeout_seconds * 1000ULL;
+    return (now_ms - u->last_spoke_ms) <= timeout_ms;
+}
+
+/* Returns true when a should be displayed before b. */
+static bool comes_before(const speaking_user_t *a, const speaking_user_t *b) {
+    bool a_active = is_active_state(a->state);
+    bool b_active = is_active_state(b->state);
+    if (a_active != b_active) {
+        return a_active;
+    }
+    if (a_active) {
+        if (a->speech_started_ms != b->speech_started_ms) {
+            return a->speech_started_ms > b->speech_started_ms;
+        }
+    } else if (a->ever_spoke != b->ever_spoke) {
+        return a->ever_spoke;
+    } else if (a->ever_spoke) {
+        if (a->last_spoke_ms != b->last_spoke_ms) {
+            return a->last_spoke_ms > b->last_spoke_ms;
+        }
+    } else if (a->join_seq != b->join_seq) {
+        return a->join_seq < b->join_seq;
+    }
+    return a->user_id < b->user_id;
+}
+
+int speaking_users_get_visible(speaking_user_t *out_array, int max_count,
+                               su_visible_mode_t mode, uint64_t now_ms,
+                               int idle_timeout_seconds) {
+    if (out_array == NULL || max_count <= 0) {
+        return 0;
+    }
+
     int count = 0;
-    time_t now = time(NULL);
-
     LOCK_ACQ();
-    speaking_user_t *prev = NULL;
-    speaking_user_t *cur = g_head;
-
-    while (cur != NULL) {
-        speaking_user_t *next = cur->next;
-
-        /* Prune expired entries */
-        if ((cur->state == SU_PASSIVE || cur->state == SU_TALKING_MUTED)
-            && (now - cur->last_update) > timeout_seconds) {
-            if (prev != NULL) {
-                prev->next = next;
-            } else {
-                g_head = next;
-            }
-            free(cur);
-            cur = next;
+    for (speaking_user_t *cur = g_head; cur != NULL; cur = cur->next) {
+        if (!is_visible(cur, mode, now_ms, idle_timeout_seconds)) {
             continue;
         }
 
-        /* Collect active (non-passive) */
-        if (cur->state != SU_PASSIVE && cur->state != SU_TALKING_MUTED && count < max_count) {
-            out_array[count++] = *cur;  /* shallow copy */
+        speaking_user_t copy = *cur;
+        copy.next = NULL;
+
+        int pos = 0;
+        while (pos < count && !comes_before(&copy, &out_array[pos])) {
+            pos++;
         }
-        prev = cur;
-        cur = next;
-    }
-    LOCK_REL();
-
-    return count;
-}
-
-void speaking_users_clear(void) {
-    LOCK_ACQ();
-    speaking_user_t *cur = g_head;
-    while (cur != NULL) {
-        speaking_user_t *next = cur->next;
-        cur->state = SU_PASSIVE;
-        cur->last_update = 0;  /* will be pruned soon */
-        cur = next;
-    }
-    LOCK_REL();
-}
-
-int speaking_users_get_all(speaking_user_t *out_array, int max_count, int timeout_seconds) {
-    int count = 0;
-    time_t now = time(NULL);
-
-    LOCK_ACQ();
-    speaking_user_t *prev = NULL;
-    speaking_user_t *cur = g_head;
-
-    while (cur != NULL) {
-        speaking_user_t *next = cur->next;
-
-        /* Prune expired entries (same as get_active) */
-        if ((cur->state == SU_PASSIVE || cur->state == SU_TALKING_MUTED)
-            && (now - cur->last_update) > timeout_seconds) {
-            if (prev != NULL) {
-                prev->next = next;
-            } else {
-                g_head = next;
-            }
-            free(cur);
-            cur = next;
+        if (pos >= max_count) {
             continue;
         }
-
-        /* Collect ALL users (including passive/muted) */
-        if (count < max_count) {
-            out_array[count++] = *cur;
+        int new_count = (count < max_count) ? count + 1 : count;
+        for (int j = new_count - 1; j > pos; j--) {
+            out_array[j] = out_array[j - 1];
         }
-        prev = cur;
-        cur = next;
+        out_array[pos] = copy;
+        count = new_count;
     }
     LOCK_REL();
-
     return count;
 }

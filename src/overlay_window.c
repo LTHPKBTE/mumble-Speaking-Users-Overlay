@@ -73,6 +73,34 @@ static void detect_system_language(void) {
 
 #define LOC(chinese, english)  (g_lang_is_chinese ? (chinese) : (english))
 
+/* Shared UI strings. Keeping one definition per label means wording changes
+ * happen in one place and the renderer/layout code reuse the same string. */
+static const char *ui_text_title(void) {
+    return LOC("说话列表", "Speaking Users");
+}
+
+static const char *ui_text_settings(void) {
+    return LOC("设置", "Settings");
+}
+
+static const char *ui_text_nobody(void) {
+    return LOC("当前没人说话...", "Nobody is speaking...");
+}
+
+static const char *ui_text_status(int state) {
+    switch (state) {
+        case 1: return LOC("说话", "Talking");
+        case 2: return LOC("密语", "Whisper");
+        case 3: return LOC("喊话", "Shout");
+        case 4: return LOC("静音说话", "Muted");
+        default: return LOC("空闲", "Idle");
+    }
+}
+
+static const char *ui_text_more(void) {
+    return LOC("--- 更多 ---", "--- More ---");
+}
+
 /* ========================================================================
  * Internal state
  * ======================================================================== */
@@ -105,8 +133,6 @@ static bool   g_last_topmost     = true;    /* last always_on_top for viewport m
 static double  g_last_mouse_activity_time = 0.0; /* ImGui::GetTime() of last hover/scroll */
 static bool    g_scrolled_by_user         = false; /* user manually scrolled */
 static float   g_last_scroll_y            = 0.0f;  /* last known scroll position */
-static uint32_t g_user_timestamps[64];      /* ordered user IDs by speaking recency */
-static int     g_user_timestamp_count     = 0;
 
 /* ---- Drag state (smooth window dragging) ---- */
 static bool    g_drag_active  = false;
@@ -147,10 +173,41 @@ static double  g_frame_target_interval = 0.0;
 static double  g_last_frame_time       = 0.0;
 
 /* ---- Global hotkeys: RegisterHotKey ---- */
-#define HOTKEY_ID_TOGGLE        100
-#define HOTKEY_ID_SHOW          101
-#define HOTKEY_ID_TOGGLE_STAGING 102  /* staging slot for atomic swap */
-#define HOTKEY_ID_SHOW_STAGING  103
+#define HOTKEY_ID_TOGGLE         100
+#define HOTKEY_ID_SHOW           101
+#define HOTKEY_ID_TOGGLE_STAGING 102
+#define HOTKEY_ID_SHOW_STAGING   103
+
+#define HOTKEY_SLOT_TOGGLE 0
+#define HOTKEY_SLOT_SHOW   1
+#define HOTKEY_SLOT_COUNT  2
+
+/* Candidate validation result (also used by the settings capture UI). */
+typedef enum {
+    HOTKEY_CANDIDATE_OK = 0,
+    HOTKEY_CANDIDATE_UNSUPPORTED_KEY,
+    HOTKEY_CANDIDATE_F12_RESERVED,
+    HOTKEY_CANDIDATE_NEEDS_MODIFIER,
+    HOTKEY_CANDIDATE_WIN_RESERVED,
+    HOTKEY_CANDIDATE_DUPLICATE
+} hotkey_candidate_result_t;
+
+/* Runtime registration state, one entry per logical slot. The Win32 ID that
+ * actually owns the registered hotkey may be either its canonical or staging
+ * ID, depending on how many successful swaps that slot has performed. */
+typedef struct {
+    bool     registered;
+    int      current_id;
+    DWORD    last_error;       /* GetLastError from a failed registration, or 0 */
+    bool     rejected_policy;  /* stored binding violates key/modifier policy */
+} hotkey_runtime_t;
+
+static hotkey_runtime_t g_hotkey_runtime[HOTKEY_SLOT_COUNT] = {
+    { false, HOTKEY_ID_TOGGLE, 0, false },
+    { false, HOTKEY_ID_SHOW,   0, false }
+};
+static const int g_hotkey_canonical_id[HOTKEY_SLOT_COUNT] = { HOTKEY_ID_TOGGLE, HOTKEY_ID_SHOW };
+static const int g_hotkey_staging_id[HOTKEY_SLOT_COUNT]   = { HOTKEY_ID_TOGGLE_STAGING, HOTKEY_ID_SHOW_STAGING };
 
 static volatile LONG g_hotkey_toggle_passthrough = 0;
 static volatile LONG g_hotkey_show_window        = 0;
@@ -217,43 +274,184 @@ static void load_cjk_font(void) {
  * Global hotkeys — RegisterHotKey
  * ======================================================================== */
 
+/* Only Ctrl/Alt/Shift are accepted as user-selectable modifiers. */
+static int normalize_hotkey_mods(int mods) {
+    return mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
+}
+
+static bool hotkey_mods_policy_valid(int mods) {
+    mods = normalize_hotkey_mods(mods);
+    if (mods & MOD_WIN) return false; /* reserved by the operating system */
+    return (mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT)) != 0;
+}
+
+static hotkey_candidate_result_t validate_hotkey_candidate(int vk, int mods,
+                                                            int other_vk, int other_mods) {
+    if (vk == 0) return HOTKEY_CANDIDATE_UNSUPPORTED_KEY;
+    if (vk == VK_F12) return HOTKEY_CANDIDATE_F12_RESERVED;
+    mods = normalize_hotkey_mods(mods);
+    if (mods & MOD_WIN) return HOTKEY_CANDIDATE_WIN_RESERVED;
+    if (!(mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT))) return HOTKEY_CANDIDATE_NEEDS_MODIFIER;
+    if (other_vk != 0 && vk == other_vk
+        && mods == normalize_hotkey_mods(other_mods)) return HOTKEY_CANDIDATE_DUPLICATE;
+    return HOTKEY_CANDIDATE_OK;
+}
+
+static const char *hotkey_candidate_error_text(hotkey_candidate_result_t result) {
+    switch (result) {
+        case HOTKEY_CANDIDATE_UNSUPPORTED_KEY:
+            return LOC("不支持的按键。请换一个键。", "Unsupported key. Press another key.");
+        case HOTKEY_CANDIDATE_F12_RESERVED:
+            return LOC("F12 保留给调试器，请换一个键。", "F12 is reserved for the debugger; choose another key.");
+        case HOTKEY_CANDIDATE_NEEDS_MODIFIER:
+            return LOC("快捷键必须包含 Ctrl、Alt、Shift 之一。",
+                       "A hotkey must include at least one of Ctrl, Alt, or Shift.");
+        case HOTKEY_CANDIDATE_WIN_RESERVED:
+            return LOC("包含 Windows 键的组合由系统保留，请换一个组合。",
+                       "Combinations that include the Windows key are reserved by the OS; choose another combination.");
+        case HOTKEY_CANDIDATE_DUPLICATE:
+            return LOC("该组合已用于插件的另一个快捷键。",
+                       "That combination is already assigned to the plugin's other hotkey.");
+        default:
+            return "";
+    }
+}
+
+/* User-facing explanation for a Windows hotkey registration error. Codes and
+ * meanings follow Microsoft's English System Error Codes / RegisterHotKey docs.
+ * Raw API names and diagnostic detail stay in the technical log. */
+static const char *hotkey_error_reason(DWORD error) {
+    switch (error) {
+        case ERROR_HOTKEY_ALREADY_REGISTERED:
+            return LOC("此快捷键已被其他程序占用", "This hotkey is already in use by another program");
+        case ERROR_ACCESS_DENIED:
+            return LOC("系统拒绝注册此快捷键", "Windows refused to register this hotkey");
+        case ERROR_INVALID_PARAMETER:
+            return LOC("不支持此快捷键组合", "This hotkey combination is not supported");
+        case ERROR_NOT_ENOUGH_MEMORY:
+            return LOC("系统资源不足，暂时无法注册快捷键", "Windows does not have enough resources to register this hotkey right now");
+        default:
+            return LOC("系统暂时无法注册此快捷键", "Windows could not register this hotkey");
+    }
+}
+
 /* Convert a Win32 VK + modifiers to a RegisterHotKey call. MOD_NOREPEAT
- * prevents the hotkey from auto-repeating while held. */
-static bool register_one_hotkey(HWND hwnd, int id, int vk, int mods) {
-    if (vk == 0 || hwnd == NULL) return false;
-    UINT fsModifiers = (UINT)mods | MOD_NOREPEAT;
-    return RegisterHotKey(hwnd, (int)id, fsModifiers, (UINT)vk) != 0;
+ * prevents the hotkey from auto-repeating while held. Caller supplies the ID
+ * so a candidate can be tried without disturbing the currently active slot. */
+static bool register_one_hotkey(HWND hwnd, int id, int vk, int mods, DWORD *error_out) {
+    if (error_out != NULL) *error_out = 0;
+    if (hwnd == NULL) {
+        if (error_out != NULL) *error_out = ERROR_INVALID_WINDOW_HANDLE;
+        return false;
+    }
+    if (vk == 0) {
+        if (error_out != NULL) *error_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    UINT fsModifiers = (UINT)normalize_hotkey_mods(mods) | MOD_NOREPEAT;
+    if (RegisterHotKey(hwnd, (int)id, fsModifiers, (UINT)vk) != 0) {
+        return true;
+    }
+    if (error_out != NULL) *error_out = GetLastError();
+    return false;
+}
+
+static void log_hotkey_failure(int slot, const char *reason, DWORD error) {
+    OW_LOGF("Hotkey slot %s registration failed (%s, error=%lu)",
+            slot == HOTKEY_SLOT_TOGGLE ? "TogglePassthrough" : "ShowWindow",
+            reason, (unsigned long)error);
+}
+
+/* Register one slot during initialisation/reset. No old registration is
+ * touched; the canonical ID is used when the slot has no active registration. */
+static bool register_hotkey_slot(int slot) {
+    hotkey_runtime_t *rt = &g_hotkey_runtime[slot];
+    int vk   = slot == HOTKEY_SLOT_TOGGLE ? g_config.hotkey_toggle_vk : g_config.hotkey_show_vk;
+    int mods = slot == HOTKEY_SLOT_TOGGLE ? g_config.hotkey_toggle_mods : g_config.hotkey_show_mods;
+
+    rt->registered = false;
+    rt->last_error = 0;
+    rt->rejected_policy = false;
+    rt->current_id = g_hotkey_canonical_id[slot];
+
+    if (vk == 0) {
+        OW_LOGF("Hotkey slot %s is unbound",
+                slot == HOTKEY_SLOT_TOGGLE ? "TogglePassthrough" : "ShowWindow");
+        return false;
+    }
+    if (!hotkey_mods_policy_valid(mods)) {
+        rt->rejected_policy = true;
+        log_hotkey_failure(slot, "key/modifier policy", ERROR_INVALID_PARAMETER);
+        return false;
+    }
+
+    HWND hwnd = g_window != NULL ? glfwGetWin32Window(g_window) : NULL;
+    DWORD err = 0;
+    int candidate = rt->current_id;
+    if (!register_one_hotkey(hwnd, candidate, vk, mods, &err)) {
+        rt->last_error = err;
+        log_hotkey_failure(slot, "RegisterHotKey", err);
+        return false;
+    }
+    rt->registered = true;
+    return true;
 }
 
 static void register_all_hotkeys(void) {
     if (g_window == NULL) return;
-    HWND hwnd = glfwGetWin32Window(g_window);
-    if (hwnd == NULL) return;
-
-    register_one_hotkey(hwnd, HOTKEY_ID_TOGGLE,
-        g_config.hotkey_toggle_vk, g_config.hotkey_toggle_mods);
-    register_one_hotkey(hwnd, HOTKEY_ID_SHOW,
-        g_config.hotkey_show_vk, g_config.hotkey_show_mods);
+    if (glfwGetWin32Window(g_window) == NULL) return;
+    for (int slot = 0; slot < HOTKEY_SLOT_COUNT; slot++) {
+        register_hotkey_slot(slot);
+    }
 }
 
 static void unregister_all_hotkeys(void) {
-    if (g_window == NULL) return;
-    HWND hwnd = glfwGetWin32Window(g_window);
-    if (hwnd == NULL) return;
-
-    UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
-    UnregisterHotKey(hwnd, HOTKEY_ID_SHOW);
-    UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE_STAGING);
-    UnregisterHotKey(hwnd, HOTKEY_ID_SHOW_STAGING);
+    if (g_window != NULL) {
+        HWND hwnd = glfwGetWin32Window(g_window);
+        if (hwnd != NULL) {
+            for (int slot = 0; slot < HOTKEY_SLOT_COUNT; slot++) {
+                UnregisterHotKey(hwnd, g_hotkey_canonical_id[slot]);
+                UnregisterHotKey(hwnd, g_hotkey_staging_id[slot]);
+            }
+        }
+    }
+    for (int slot = 0; slot < HOTKEY_SLOT_COUNT; slot++) {
+        g_hotkey_runtime[slot].registered = false;
+        g_hotkey_runtime[slot].current_id = g_hotkey_canonical_id[slot];
+    }
 }
 
-/* Try an atomic swap: register candidate on staging ID, then swap. */
-static bool replace_registered_hotkey(HWND hwnd, int active_id, int staging_id,
-                                      int vk, int mods) {
-    if (vk == 0) return false;
-    if (!register_one_hotkey(hwnd, staging_id, vk, mods)) return false;
-    UnregisterHotKey(hwnd, active_id);
-    /* Active/staging IDs are now swapped logically — caller tracks which is which. */
+/*
+ * Atomically replace one slot's binding. The candidate is first registered
+ * under this slot's alternate ID while the old registration is still active.
+ * Only after that succeeds is the old ID released. On failure the old binding
+ * (and its runtime state) is left completely untouched.
+ */
+static bool replace_registered_hotkey(int slot, int vk, int mods) {
+    hotkey_runtime_t *rt = &g_hotkey_runtime[slot];
+    HWND hwnd = g_window != NULL ? glfwGetWin32Window(g_window) : NULL;
+    int candidate = rt->registered
+        ? (rt->current_id == g_hotkey_canonical_id[slot] ? g_hotkey_staging_id[slot] : g_hotkey_canonical_id[slot])
+        : g_hotkey_canonical_id[slot];
+
+    DWORD err = 0;
+    if (!register_one_hotkey(hwnd, candidate, vk, mods, &err)) {
+        rt->rejected_policy = false;
+        rt->last_error = err;
+        log_hotkey_failure(slot, "RegisterHotKey (replacement)", err);
+        return false;
+    }
+
+    if (rt->registered) {
+        UnregisterHotKey(hwnd, rt->current_id);
+    }
+    rt->current_id = candidate;
+    rt->registered = true;
+    rt->last_error = 0;
+    rt->rejected_policy = false;
+    OW_LOGF("Hotkey slot %s %s (vk=%d mods=%d runtime_id=%d)",
+            slot == HOTKEY_SLOT_TOGGLE ? "TogglePassthrough" : "ShowWindow",
+            rt->registered ? "registered" : "not registered", vk, normalize_hotkey_mods(mods), candidate);
     return true;
 }
 
@@ -663,21 +861,28 @@ int overlay_window_init(const overlay_config_t *cfg) {
     /* Install close callback */
     glfwSetWindowCloseCallback(g_window, on_window_close);
 
+    /* Register global hotkeys before applying window flags so that recovery
+     * availability is known when deciding whether passthrough/hiding is safe. */
+    register_all_hotkeys();
+
+    if (g_config.mouse_passthrough && !g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered) {
+        g_config.mouse_passthrough = false;
+        OW_LOG("Toggle-passthrough hotkey unavailable: mouse passthrough disabled for safety");
+        overlay_config_save();
+    }
+    if (!g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered && g_window_hidden) {
+        g_window_hidden = false;
+        g_user_hid_window = false;
+        OW_LOG("Show-window hotkey unavailable: restoring overlay visibility for safety");
+    }
+
+    /* Any unavailable slot on startup opens Settings on the first frame so the
+     * persistent per-slot error state and warnings are immediately visible. */
+    g_hotkey_conflict_on_init = !g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered
+                             || !g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered;
+
     /* Apply config (passthrough, toolwindow, topmost) via native/glfw APIs safely */
     apply_config_to_window();
-
-    /* Register global hotkeys via RegisterHotKey (zero-latency, no hook overhead).
-     * Check for conflicts — if any hotkey fails, auto-popup settings on first frame. */
-    {
-        HWND hwnd = glfwGetWin32Window(g_window);
-        bool ok_toggle = register_one_hotkey(hwnd, HOTKEY_ID_TOGGLE,
-            g_config.hotkey_toggle_vk, g_config.hotkey_toggle_mods);
-        bool ok_show   = register_one_hotkey(hwnd, HOTKEY_ID_SHOW,
-            g_config.hotkey_show_vk, g_config.hotkey_show_mods);
-        if (!ok_toggle || !ok_show) {
-            g_hotkey_conflict_on_init = true;
-        }
-    }
 
     g_first_frame = true;
 
@@ -700,10 +905,16 @@ int overlay_window_init(const overlay_config_t *cfg) {
  * ======================================================================== */
 static void on_window_close(GLFWwindow *win) {
     (void)win;
+    glfwSetWindowShouldClose(g_window, GLFW_FALSE);
+    if (!g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered) {
+        /* Hiding without a working Show hotkey would leave no way back. */
+        g_settings_open = true;
+        OW_LOG("Show-window hotkey unavailable: hide request blocked");
+        return;
+    }
     g_window_hidden = true;
     g_user_hid_window = true;
     glfwHideWindow(g_window);
-    glfwSetWindowShouldClose(g_window, GLFW_FALSE);
 }
 
 /* ========================================================================
@@ -740,10 +951,14 @@ static LRESULT CALLBACK overlay_window_proc(HWND hwnd, UINT msg, WPARAM wParam, 
     /* Global hotkey (RegisterHotKey) */
     if (msg == WM_HOTKEY) {
         int id = (int)wParam;
-        if (id == HOTKEY_ID_TOGGLE) {
+        /* A slot's active Win32 ID alternates between its canonical and staging
+         * IDs after atomic replacements, so match the runtime state. */
+        if (g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered
+            && id == g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].current_id) {
             InterlockedExchange(&g_hotkey_toggle_passthrough, 1);
             return 0;
-        } else if (id == HOTKEY_ID_SHOW) {
+        } else if (g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered
+                   && id == g_hotkey_runtime[HOTKEY_SLOT_SHOW].current_id) {
             InterlockedExchange(&g_hotkey_show_window, 1);
             return 0;
         }
@@ -771,6 +986,11 @@ static void apply_config_to_window(void) {
     style.Colors[ImGuiCol_WindowBg].w = clamp01f(g_config.alpha);
 
     if (!g_window) return;
+
+    /* Never keep click-through active without its escape hotkey. */
+    if (g_config.mouse_passthrough && !g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered) {
+        g_config.mouse_passthrough = false;
+    }
 
     glfwSetWindowAttrib(g_window, GLFW_FLOATING,
         g_config.always_on_top ? GLFW_TRUE : GLFW_FALSE);
@@ -870,13 +1090,28 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         apply_config_to_window();
     }
 
-    /* ---- Process global keyboard shortcuts ---- */
-    if (InterlockedCompareExchange(&g_hotkey_toggle_passthrough, 0, 1) == 1) {
-        g_config.mouse_passthrough = !g_config.mouse_passthrough;
+    /* ---- Recovery safety: never stay click-through or hidden without its key ---- */
+    if (g_config.mouse_passthrough && !g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered) {
+        g_config.mouse_passthrough = false;
         apply_config_to_window();
     }
+    if (g_window_hidden && !g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered) {
+        g_window_hidden = false;
+        g_user_hid_window = false;
+        g_user_saw_speaking_after_hide = false;
+        glfwShowWindow(g_window);
+        g_settings_open = true;
+    }
+
+    /* ---- Process global keyboard shortcuts ---- */
+    if (InterlockedCompareExchange(&g_hotkey_toggle_passthrough, 0, 1) == 1) {
+        if (g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered) {
+            g_config.mouse_passthrough = !g_config.mouse_passthrough;
+            apply_config_to_window();
+        }
+    }
     if (InterlockedCompareExchange(&g_hotkey_show_window, 0, 1) == 1) {
-        if (g_window_hidden) {
+        if (g_window_hidden && g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered) {
             g_window_hidden = false;
             g_user_hid_window = false;
             g_user_saw_speaking_after_hide = false;
@@ -909,54 +1144,17 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
     }
 
     /* ---- Poll the speaker list even when the main window is hidden. ---- */
-    uint32_t user_ids[64];
-    char     names[64][128];
-    int      states[64];
-    int user_count = poll ? poll(userdata, user_ids, names, states, 64) : 0;
+    uint32_t user_ids[OVERLAY_MAX_POLL_USERS];
+    char     names[OVERLAY_MAX_POLL_USERS][128];
+    int      states[OVERLAY_MAX_POLL_USERS];
+    int user_count = poll ? poll(userdata, user_ids, names, states, OVERLAY_MAX_POLL_USERS) : 0;
+    if (user_count < 0) user_count = 0;
+    if (user_count > OVERLAY_MAX_POLL_USERS) user_count = OVERLAY_MAX_POLL_USERS;
     PROF_TICK();
 
-    {
-        double now = ImGui::GetTime();
-        for (int i = 0; i < user_count; i++) {
-            int found = -1;
-            for (int j = 0; j < g_user_timestamp_count; j++) {
-                if (g_user_timestamps[j] == user_ids[i]) { found = j; break; }
-            }
-            if (found < 0) {
-                if (g_user_timestamp_count < 64) {
-                    g_user_timestamps[g_user_timestamp_count++] = user_ids[i];
-                    found = g_user_timestamp_count - 1;
-                }
-            }
-            if (found > 0) {
-                uint32_t tmp = g_user_timestamps[found];
-                memmove(&g_user_timestamps[1], &g_user_timestamps[0],
-                        (size_t)found * sizeof(uint32_t));
-                g_user_timestamps[0] = tmp;
-            }
-        }
-    }
-
-    int  display_idx[64];
-    int  display_count = 0;
-    {
-        bool used[64] = {false};
-        for (int t = 0; t < g_user_timestamp_count && display_count < user_count; t++) {
-            for (int i = 0; i < user_count; i++) {
-                if (!used[i] && user_ids[i] == g_user_timestamps[t]) {
-                    used[i] = true;
-                    display_idx[display_count++] = i;
-                    break;
-                }
-            }
-        }
-        for (int i = 0; i < user_count && display_count < user_count; i++) {
-            if (!used[i]) {
-                used[i] = true;
-                display_idx[display_count++] = i;
-            }
-        }
-    }
+    /* The registry already returns rows in display order (active speakers first,
+     * most recently started speech first). Keep that order verbatim. */
+    int display_count = user_count;
 
     /* ---- Auto-show logic ---- */
     if (g_window_hidden && !g_user_hid_window && user_count > 0) {
@@ -992,6 +1190,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                                     | ImGuiWindowFlags_NoCollapse
                                     | ImGuiWindowFlags_NoBringToFrontOnFocus
                                     | ImGuiWindowFlags_NoSavedSettings
+                                    | ImGuiWindowFlags_NoScrollbar
+                                    | ImGuiWindowFlags_NoScrollWithMouse
                                     | ImGuiWindowFlags_AlwaysAutoResize;
 
         if (g_config.mouse_passthrough) {
@@ -1037,19 +1237,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         ImGui::PushStyleColor(ImGuiCol_Text, base_text_col); pushed_colors++;
 
         float max_w = 0.0f;
-        for (int di = 0; di < display_count; di++) {
-            int i = display_idx[di];
+        for (int i = 0; i < display_count; i++) {
             char text_buf[256];
             snprintf(text_buf, sizeof(text_buf), "  \xe2\x97\x8f  %s  ", names[i]);
             float w = ImGui::CalcTextSize(text_buf).x;
 
-            const char *status_text;
-            switch (states[i]) {
-                case 1: status_text = LOC("说话", "Talking"); break;
-                case 2: status_text = LOC("密语", "Whisper"); break;
-                case 3: status_text = LOC("喊话", "Shout"); break;
-                default: status_text = LOC("空闲", "Idle"); break;
-            }
+            const char *status_text = ui_text_status(states[i]);
             float st_w = ImGui::CalcTextSize(status_text).x;
             float row_w = w + st_w + 30.0f; 
             if (row_w > max_w) max_w = row_w;
@@ -1057,8 +1250,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
         float top_bar_w = 0.0f;
         if (!g_config.mouse_passthrough) {
-            top_bar_w = ImGui::CalcTextSize(LOC("说话列表", "Speaking Users")).x 
-                      + ImGui::CalcTextSize(LOC("设置", "Settings")).x 
+            top_bar_w = ImGui::CalcTextSize(ui_text_title()).x
+                      + ImGui::CalcTextSize(ui_text_settings()).x
                       + ImGui::CalcTextSize("X").x + 40.0f;
         }
         if (max_w < top_bar_w) max_w = top_bar_w;
@@ -1068,8 +1261,9 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             max_w += ImGui::GetStyle().ScrollbarSize + 10.0f; 
         }
 
+        const float list_text_indent = ImGui::CalcTextSize("  ").x;
         if (user_count == 0) {
-            float empty_w = ImGui::CalcTextSize(LOC("  当前没人说话...", "  Nobody is speaking...")).x + 20.0f;
+            float empty_w = ImGui::CalcTextSize(ui_text_nobody()).x + list_text_indent + 20.0f;
             if (max_w < empty_w) max_w = empty_w;
         }
 
@@ -1078,9 +1272,9 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
 
             ImVec2 title_pos = ImGui::GetCursorScreenPos();
-            ImGui::TextColored(with_text_alpha(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), LOC("说话列表", "Speaking Users"));
+            ImGui::TextColored(with_text_alpha(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), "%s", ui_text_title());
 
-            float btn_w = ImGui::CalcTextSize(LOC("设置", "Settings")).x + 12.0f;
+            float btn_w = ImGui::CalcTextSize(ui_text_settings()).x + 12.0f;
             float close_w = ImGui::CalcTextSize("X").x + 12.0f;
             float btn_area = btn_w + 4.0f + close_w;
 
@@ -1092,7 +1286,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             if (btn_target_x < cx) btn_target_x = cx;
             ImGui::SetCursorPosX(btn_target_x);
 
-            if (ImGui::SmallButton(LOC("设置", "Settings"))) {
+            if (ImGui::SmallButton(ui_text_settings())) {
                 g_settings_open = !g_settings_open;
             }
             if (ImGui::IsItemHovered()) is_interactive_hovered = true;
@@ -1100,13 +1294,23 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             ImGui::SameLine(0.0f, 2.0f);
             ImGui::SetCursorPosX(btn_target_x + btn_w + 4.0f);
             if (ImGui::SmallButton("X")) {
-                g_user_hid_window = true;
-                g_window_hidden = true;
-                glfwHideWindow(g_window);
-                g_drag_active = false;
+                if (g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered) {
+                    g_user_hid_window = true;
+                    g_window_hidden = true;
+                    glfwHideWindow(g_window);
+                    g_drag_active = false;
+                } else {
+                    /* Keep the window visible and surface the persistent warning. */
+                    g_settings_open = true;
+                    OW_LOG("Show-window hotkey unavailable: hide request blocked");
+                }
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s", LOC("隐藏窗口（插件继续运行）", "Hide window (plugin keeps running)"));
+                if (g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered) {
+                    ImGui::SetTooltip("%s", LOC("隐藏窗口（插件继续运行）", "Hide window (plugin keeps running)"));
+                } else {
+                    ImGui::SetTooltip("%s", LOC("显示窗口快捷键不可用，已阻止隐藏。", "Show-window hotkey is unavailable; hiding is blocked."));
+                }
                 is_interactive_hovered = true;
             }
         }
@@ -1119,14 +1323,22 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             g_last_mouse_activity_time = ImGui::GetTime();
         }
         double idle_seconds = ImGui::GetTime() - g_last_mouse_activity_time;
-        if (g_config.mouse_passthrough || idle_seconds > 10.0) {
+        if (g_config.mouse_passthrough) {
+            /* Passthrough is explicitly documented to stay at the top. Clear the
+             * user-scroll latch here; the idle branch below never runs while it
+             * is set, so otherwise scrolling before enabling passthrough pins the
+             * list at the old offset indefinitely. */
+            g_scrolled_by_user = false;
+            should_snap_to_top = true;
+        } else if (idle_seconds > 10.0) {
             if (!g_scrolled_by_user) should_snap_to_top = true;
         } else {
             g_scrolled_by_user = false;
         }
 
         if (user_count == 0) {
-            ImGui::TextColored(with_text_alpha(ImVec4(0.45f, 0.45f, 0.45f, 1.0f)), LOC("  当前没人说话...", "  Nobody is speaking..."));
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + list_text_indent);
+            ImGui::TextColored(with_text_alpha(ImVec4(0.45f, 0.45f, 0.45f, 1.0f)), "%s", ui_text_nobody());
         } else {
             int pinned_count = (display_count < max_vis) ? display_count : max_vis;
             // Add 4px margin to prevent floating-point rounding from forcing a scrollbar unnecessarily
@@ -1156,24 +1368,25 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             }
 
             for (int di = 0; di < display_count; di++) {
-                int i = display_idx[di];
-                bool is_idle = (states[i] == 0 || states[i] == 4);
+                int i = di;
+                bool is_idle = (states[i] == 0);
 
                 /* Filter: skip idle users unless show_all_users or show_recent_speakers */
                 if (is_idle && !g_config.show_all_users && !g_config.show_recent_speakers) continue;
 
                 ImVec4 col;
-                const char *status_text;
                 switch (states[i]) {
-                    case 1: col = ImVec4(0.2f, 1.0f, 0.3f, 1.0f); status_text = LOC("说话", "Talking"); break;
-                    case 2: col = ImVec4(1.0f, 0.9f, 0.2f, 1.0f); status_text = LOC("密语", "Whisper"); break;
-                    case 3: col = ImVec4(1.0f, 0.25f, 0.25f, 1.0f); status_text = LOC("喊话", "Shout"); break;
-                    default: col = ImVec4(0.7f, 0.7f, 0.7f, 1.0f); status_text = LOC("空闲", "Idle"); break;
+                    case 1: col = ImVec4(0.2f, 1.0f, 0.3f, 1.0f); break;
+                    case 2: col = ImVec4(1.0f, 0.9f, 0.2f, 1.0f); break;
+                    case 3: col = ImVec4(1.0f, 0.25f, 0.25f, 1.0f); break;
+                    case 4: col = ImVec4(0.65f, 0.7f, 0.8f, 1.0f); break;
+                    default: col = ImVec4(0.7f, 0.7f, 0.7f, 1.0f); break;
                 }
+                const char *status_text = ui_text_status(states[i]);
 
                 if (di == pinned_count) {
                     ImGui::Separator();
-                    ImGui::TextColored(with_text_alpha(ImVec4(0.4f, 0.4f, 0.4f, 1.0f)), "%s", LOC("---------- 更多 ----------", "--- more ---"));
+                    ImGui::TextColored(with_text_alpha(ImVec4(0.4f, 0.4f, 0.4f, 1.0f)), "%s", ui_text_more());
                 }
 
                 bool is_pinned = (di < pinned_count);
@@ -1287,7 +1500,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
      * Settings panel (rendered independently from main-window visibility)
      * ================================================================ */
     if (g_settings_open) {
-        ImGui::Begin(LOC("设置", "Settings"), &g_settings_open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::Begin(ui_text_settings(), &g_settings_open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
             // Track whether any relevant setting has changed
             bool settings_changed = false;
 
@@ -1307,7 +1520,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             if (ImGui::Checkbox(LOC("允许危险透明度", "Allow risky opacity"), &g_config.dangerous_alpha_allowed)) settings_changed = true;
             if (any_low && !g_config.dangerous_alpha_allowed) {
                 ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f),
-                    LOC("文字透明度不低于 0.2。\n勾选后可调低。", "Text opacity capped at 0.2.\nCheck to allow lower values."));
+                    LOC("文字透明度不低于 0.2。\n勾选后可调低。", "Text opacity has a minimum of 0.2.\nCheck to allow lower values."));
             }
 
             ImGui::Separator();
@@ -1322,7 +1535,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
             if (ImGui::Checkbox(LOC("窗口置顶", "Always on top"), &g_config.always_on_top)) settings_changed = true;
 
-            if (ImGui::Checkbox(LOC("鼠标穿透", "Mouse passthrough"), &g_config.mouse_passthrough)) settings_changed = true;
+            {
+                bool toggle_available = g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered;
+                if (!toggle_available) ImGui::BeginDisabled();
+                if (ImGui::Checkbox(LOC("鼠标穿透", "Mouse passthrough"), &g_config.mouse_passthrough)) settings_changed = true;
+                if (!toggle_available) ImGui::EndDisabled();
+            }
             if (g_config.mouse_passthrough) {
                 ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f),
                     LOC("启用后将无法用鼠标点击窗口。\n使用快捷键可关闭穿透。", "Cannot click the window once enabled.\nUse the hotkey to disable passthrough."));
@@ -1348,13 +1566,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 ImGui::Spacing();
                 if (ImGui::Checkbox(LOC("显示刚刚发言的用户", "Show recently speaking users"), &g_config.show_recent_speakers)) settings_changed = true;
                 if (g_config.show_recent_speakers) {
-                    if (ImGui::SliderFloat(LOC("未发言用户透明度", "Idle user opacity"), &g_config.idle_user_alpha, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_None)) settings_changed = true;
+                    if (ImGui::SliderFloat(LOC("空闲用户透明度", "Idle user opacity"), &g_config.idle_user_alpha, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_None)) settings_changed = true;
                     if (g_config.idle_user_alpha < 0.2f && !g_config.dangerous_alpha_allowed) {
                         g_config.idle_user_alpha = 0.2f;
                     }
-                    if (ImGui::SliderInt(LOC("空闲超时(秒)", "Idle timeout(s)"), &g_config.idle_timeout_seconds, 1, 120, "%d", ImGuiSliderFlags_None)) settings_changed = true;
+                    if (ImGui::SliderInt(LOC("空闲超时（秒）", "Idle timeout (s)"), &g_config.idle_timeout_seconds, 1, 120, "%d", ImGuiSliderFlags_None)) settings_changed = true;
                     ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
-                        LOC("超过超时时间的未发言用户将从列表中移除。", "Idle users beyond timeout will be removed from the list."));
+                        LOC("超过超时时间的用户将从当前列表隐藏。", "Idle users past the timeout are hidden from the list."));
                 } else {
                     ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
                         LOC("仅显示正在发言的用户。", "Only show users who are currently speaking."));
@@ -1435,6 +1653,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 /* Static state for hotkey capture */
                 static int  g_hotkey_capture_target = 0; /* 0=none, 1=toggle, 2=show */
                 static bool g_hotkey_capture_active = false;
+                static hotkey_candidate_result_t g_hotkey_candidate_error = HOTKEY_CANDIDATE_OK;
+                static DWORD g_hotkey_register_error = 0;
+
+                const ImVec4 col_ok(0.45f, 0.9f, 0.55f, 1.0f);
+                const ImVec4 col_err(1.0f, 0.35f, 0.35f, 1.0f);
+                const ImVec4 col_warn(1.0f, 0.8f, 0.3f, 1.0f);
 
                 auto hotkey_button = [&](const char* label, const char* label_en,
                                          int *pvk, int *pmods, int target_id) {
@@ -1442,19 +1666,23 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     ImGui::SameLine(180.0f);
                     std::string cap_text;
                     if (g_hotkey_capture_active && g_hotkey_capture_target == target_id) {
-                        cap_text = LOC("请按键… (Esc取消)", "Press key… (Esc cancel)");
+                        cap_text = LOC("请按键...（按 Esc 取消）", "Press a key... (Esc to cancel)");
                     } else {
                         cap_text = format_hotkey(*pvk, *pmods);
                     }
                     if (ImGui::Button(cap_text.c_str(), ImVec2(200.0f, 0.0f))) {
                         g_hotkey_capture_active = true;
                         g_hotkey_capture_target = target_id;
+                        g_hotkey_candidate_error = HOTKEY_CANDIDATE_OK;
+                        g_hotkey_register_error = 0;
                     }
 
                     if (g_hotkey_capture_active && g_hotkey_capture_target == target_id) {
                         ImGuiIO& io_cap = ImGui::GetIO();
                         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
                             g_hotkey_capture_active = false;
+                            g_hotkey_candidate_error = HOTKEY_CANDIDATE_OK;
+                            g_hotkey_register_error = 0;
                         } else {
                             /* Poll all named keys for capture */
                             for (int ki = ImGuiKey_NamedKey_BEGIN; ki < ImGuiKey_NamedKey_END; ki++) {
@@ -1501,28 +1729,110 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                                         case ImGuiKey_Apostrophe:  nvk = VK_OEM_7; break;
                                         default: break;
                                     }
-                                    if (nvk != 0) {
+                                    g_hotkey_candidate_error = HOTKEY_CANDIDATE_OK;
+                                    g_hotkey_register_error = 0;
+                                    if (nvk == 0) {
+                                        g_hotkey_candidate_error = HOTKEY_CANDIDATE_UNSUPPORTED_KEY;
+                                    } else {
                                         int nmods = 0;
                                         if (io_cap.KeyCtrl)  nmods |= MOD_CONTROL;
                                         if (io_cap.KeyShift) nmods |= MOD_SHIFT;
                                         if (io_cap.KeyAlt)   nmods |= MOD_ALT;
                                         if (io_cap.KeySuper) nmods |= MOD_WIN;
-                                        *pvk = nvk;
-                                        *pmods = nmods;
-                                        settings_changed = true;
-                                        g_hotkey_capture_active = false;
 
-                                        /* Re-register hotkeys on change */
-                                        unregister_all_hotkeys();
-                                        register_all_hotkeys();
-                                        /* Clear conflict flag — new key may not conflict */
-                                        g_hotkey_conflict_on_init = false;
+                                        if (nvk == *pvk
+                                            && normalize_hotkey_mods(nmods) == normalize_hotkey_mods(*pmods)) {
+                                            /* Re-entering the current combination is a no-op, not a conflict
+                                             * with our own existing registration. */
+                                            g_hotkey_capture_active = false;
+                                        } else {
+                                        int other_vk, other_mods;
+                                        if (target_id == 1) {
+                                            other_vk = g_config.hotkey_show_vk;
+                                            other_mods = g_config.hotkey_show_mods;
+                                        } else {
+                                            other_vk = g_config.hotkey_toggle_vk;
+                                            other_mods = g_config.hotkey_toggle_mods;
+                                        }
+                                        hotkey_candidate_result_t valid =
+                                            validate_hotkey_candidate(nvk, nmods, other_vk, other_mods);
+                                        if (valid != HOTKEY_CANDIDATE_OK) {
+                                            g_hotkey_candidate_error = valid;
+                                        } else {
+                                            int slot = target_id == 1 ? HOTKEY_SLOT_TOGGLE : HOTKEY_SLOT_SHOW;
+                                            /* Candidate must register successfully before the live
+                                             * config or the old working binding is touched. */
+                                            if (replace_registered_hotkey(slot, nvk, nmods)) {
+                                                *pvk = nvk;
+                                                *pmods = nmods;
+                                                settings_changed = true;
+                                                g_hotkey_capture_active = false;
+                                            } else {
+                                                g_hotkey_register_error = g_hotkey_runtime[slot].last_error;
+                                            }
+                                        }
+                                        }
                                     }
                                     break;
                                 }
                             }
                         }
                     }
+
+                    /* Per-slot truth: never imply a binding works merely because a key is displayed. */
+                    int slot = target_id == 1 ? HOTKEY_SLOT_TOGGLE : HOTKEY_SLOT_SHOW;
+                    hotkey_runtime_t &rt = g_hotkey_runtime[slot];
+                    /* Indentation belongs to the layout, not to translatable text. */
+                    const float status_indent = ImGui::CalcTextSize("  ").x;
+                    ImGui::Indent(status_indent);
+                    if (rt.registered) {
+                        ImGui::TextColored(col_ok, "%s", LOC("已注册，当前有效。", "Registered and active."));
+                    } else if (*pvk == 0) {
+                        ImGui::TextColored(col_warn, "%s",
+                            target_id == 1
+                                ? LOC("未绑定：鼠标穿透已禁用。", "Unbound: mouse passthrough is disabled.")
+                                : LOC("未绑定：已禁止隐藏窗口。", "Unbound: hiding the window is disabled."));
+                    } else if (rt.rejected_policy) {
+                        ImGui::TextColored(col_err, "%s",
+                            target_id == 1
+                                ? LOC("不符合快捷键规则，已禁用鼠标穿透；请重新设置。",
+                                      "This combination does not meet the hotkey rules; mouse passthrough is disabled. Set it again.")
+                                : LOC("不符合快捷键规则，已禁止隐藏窗口；请重新设置。",
+                                      "This combination does not meet the hotkey rules; hiding the window is disabled. Set it again."));
+                    } else {
+                        char err_text[384];
+                        snprintf(err_text, sizeof(err_text),
+                                 target_id == 1
+                                     ? LOC("无法使用：%s（错误代码 %lu）。鼠标穿透已禁用。",
+                                           "Unavailable: %s (error code %lu). Mouse passthrough is disabled.")
+                                     : LOC("无法使用：%s（错误代码 %lu）。已禁止隐藏窗口。",
+                                           "Unavailable: %s (error code %lu). Hiding the window is disabled."),
+                                 hotkey_error_reason(rt.last_error), (unsigned long)rt.last_error);
+                        ImGui::TextColored(col_err, "%s", err_text);
+                    }
+
+                    if (g_hotkey_capture_active && g_hotkey_capture_target == target_id) {
+                        if (g_hotkey_candidate_error != HOTKEY_CANDIDATE_OK) {
+                            ImGui::TextColored(col_err, "%s", hotkey_candidate_error_text(g_hotkey_candidate_error));
+                        } else if (g_hotkey_register_error != 0) {
+                            char err_text[384];
+                            if (rt.registered) {
+                                snprintf(err_text, sizeof(err_text),
+                                         LOC("无法使用：%s（错误代码 %lu）。原来的快捷键仍然有效。",
+                                             "Unavailable: %s (error code %lu). The previous hotkey is still active."),
+                                         hotkey_error_reason(g_hotkey_register_error),
+                                         (unsigned long)g_hotkey_register_error);
+                            } else {
+                                snprintf(err_text, sizeof(err_text),
+                                         LOC("无法使用：%s（错误代码 %lu）。",
+                                             "Unavailable: %s (error code %lu)."),
+                                         hotkey_error_reason(g_hotkey_register_error),
+                                         (unsigned long)g_hotkey_register_error);
+                            }
+                            ImGui::TextColored(col_err, "%s", err_text);
+                        }
+                    }
+                    ImGui::Unindent(status_indent);
                 };
 
                 hotkey_button("切换穿透", "Toggle Passthrough",
@@ -1531,8 +1841,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     &g_config.hotkey_show_vk, &g_config.hotkey_show_mods, 2);
 
                 ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                    LOC("快捷键被占用时，请更换组合键。",
-                        "If the hotkey is occupied, change the key combination."));
+                    LOC("快捷键必须包含 Ctrl、Alt、Shift 之一；不支持 Windows 键组合与 F12。",
+                        "Hotkeys must include at least one of Ctrl, Alt, or Shift; Windows-key combinations and F12 are not supported."));
             }
 
             ImGui::Separator();
@@ -1547,13 +1857,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 if (g_config.vsync_enabled) {
                     ImGui::SameLine();
                     ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f),
-                        LOC("部分系统上VSync可能导致高CPU占用",
-                            "VSync may cause high CPU usage on some systems"));
+                        LOC("部分系统上，开启垂直同步可能导致高 CPU 占用。",
+                            "On some systems, VSync may cause high CPU usage."));
                 }
                 if (g_was_legacy_upgrade) {
                     ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f),
                         LOC("已从旧版配置升级，垂直同步已自动关闭。如需开启请手动勾选。",
-                            "Upgraded from an older config — VSync was turned off. Re-enable above if needed."));
+                            "VSync was turned off after upgrading from an older config. Re-enable it above if needed."));
                 }
 
                 /* Auto-detect monitor refresh rate */
@@ -1596,8 +1906,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 };
 
                 ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                    LOC("优先级: 设置面板 > 可点击 > 穿透。范围 15-400。",
-                        "Priority: Settings panel > Clickable > Passthrough. Range 15-400."));
+                    LOC("优先级：打开设置时 FPS > 可点击时 FPS > 点击穿透时 FPS。范围 15-400。",
+                        "Priority: Settings FPS > Clickable FPS > Passthrough FPS. Range 15-400."));
 
                 if (!g_config.vsync_enabled) {
                     bool auto_locked = g_config.auto_detect_refresh;
@@ -1608,12 +1918,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
                     if (auto_locked) {
                         ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                            LOC("可点击/设置 FPS 由显示器刷新率自动决定。",
-                                "Clickable/Settings FPS auto-set from monitor refresh rate."));
+                            LOC("可点击时 FPS 和打开设置时 FPS 已自动设为显示器刷新率。",
+                                "Clickable FPS and Settings FPS are set automatically from the monitor refresh rate."));
                     }
                 } else {
                     ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                        LOC("垂直同步启用时，上述帧率设置无效。",
+                        LOC("开启垂直同步时，上述帧率设置无效。",
                             "When VSync is enabled, the FPS settings above have no effect."));
                 }
             }

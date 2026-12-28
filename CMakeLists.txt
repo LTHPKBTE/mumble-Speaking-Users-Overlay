@@ -9,10 +9,18 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(SpeakingUsersOverlay
-    VERSION "1.0.0"
+    VERSION "0.2.0"
     DESCRIPTION "Mumble plugin: overlay window showing currently speaking users"
     LANGUAGES C CXX
 )
+
+include(CTest)
+
+if(MSVC)
+    # Source files contain UTF-8 string literals without a BOM. Without this,
+    # MSVC interprets them using the system code page and can fail on CJK text.
+    add_compile_options(/utf-8)
+endif()
 
 # ============================================================
 # Options
@@ -192,4 +200,22 @@ if(OVERLAY_BUILD_STANDALONE)
     )
     target_compile_definitions(overlay_test PRIVATE OVERLAY_STANDALONE_TEST)
     target_compile_definitions(overlay_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+# ============================================================
+# Deterministic unit tests (no window, no Mumble, no real-time waits)
+# ============================================================
+if(BUILD_TESTING)
+    add_executable(speaking_users_test
+        test/test_speaking_users.c
+        src/speaking_users.c
+    )
+    set_source_files_properties(
+        test/test_speaking_users.c
+        src/speaking_users.c
+        PROPERTIES LANGUAGE CXX
+    )
+    target_include_directories(speaking_users_test PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_compile_definitions(speaking_users_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+    add_test(NAME speaking_users COMMAND speaking_users_test)
 endif()

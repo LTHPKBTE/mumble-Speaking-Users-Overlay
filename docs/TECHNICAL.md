@@ -1,17 +1,15 @@
 # Technical Notes
 
-This document covers implementation details and design decisions. For usage, build, and installation, see [README.md](./README.md).
-
-!! Notice: This document was generated autonomously by AI; I make no guarantees regarding its accuracy or reliability, and I sincerely apologize for any errors it may contain. !!
+Implementation details and design notes for the Speaking Users Overlay plugin. For installation and usage, see [README.md](../README.md).
 
 ## Table of Contents
 
 - [Framerate Control](#framerate-control)
 - [Global Hotkeys (RegisterHotKey)](#global-hotkeys-registerhotkey)
-- [Architecture](#architecture)
-- [GPU Driver VSync Busy-Wait](#gpu-driver-vsync-busy-wait)
 - [High-Resolution Frame Timer](#high-resolution-frame-timer)
+- [GPU Driver VSync Busy-Wait](#gpu-driver-vsync-busy-wait)
 - [glfwSetWindowAttrib Wrapper](#glfwsetwindowattrib-wrapper)
+- [Architecture](#architecture)
 
 ---
 
@@ -19,49 +17,39 @@ This document covers implementation details and design decisions. For usage, bui
 
 ### Priority System
 
-The effective target FPS is recalculated every frame based on the overlay's current state:
+The target FPS is evaluated every frame from the current overlay state:
 
 | Priority | State | Config Key | Default |
 |---|---|---|---|
 | 1 (highest) | Settings panel is open | `fps_settings_open` | 60 |
-| 2 | Window is clickable (not in passthrough mode) | `fps_clickable` | 60 |
-| 3 (lowest) | Passthrough mode | `fps_passthrough` | 15 |
+| 2 | Main window is clickable | `fps_clickable` | 60 |
+| 3 (lowest) | Mouse passthrough is active | `fps_passthrough` | 15 |
 
-When VSync is enabled (`vsync_enabled = true`), all FPS profiles are ignored and `glfwSwapInterval(1)` is used instead.
+When `vsync_enabled` is `true`, these profiles are ignored and `glfwSwapInterval(1)` is used instead.
 
 ### Legacy Config Upgrade (VSync)
 
-Old versions of the plugin stored framerate settings under a different key (`custom_fps_enabled`). When a legacy config file is detected on load:
+Older versions stored framerate options under `custom_fps_enabled`. When a config file containing `custom_fps_enabled` is loaded:
 
-- VSync is **forced off** regardless of the old setting — the GPU driver busy-wait behaviour (see [GPU Driver VSync Busy-Wait](#gpu-driver-vsync-busy-wait)) makes it undesirable for an overlay at typical refresh rates.
-- The settings panel auto-opens on the first frame with a notice.
-- The user can re-enable VSync in the settings panel if desired; the new choice is saved normally and not overridden on subsequent launches.
-- Detection is based on the presence of the `custom_fps_enabled` key in the config file — once the file is saved in the new format that key is no longer written.
+- VSync is forced off regardless of the previous setting, to avoid the GPU driver busy-wait issue described below.
+- The settings panel opens on the first frame with an upgrade notice.
+- Re-enabling VSync afterwards works normally and persists across launches, because `custom_fps_enabled` is dropped once the config is saved in the new format.
 
 ### Auto-Detect Monitor Refresh Rate
 
-When `auto_detect_refresh` is enabled (default):
+When `auto_detect_refresh` is enabled (default), the plugin determines the refresh rate of the monitor containing the window center:
 
-1. The plugin queries the monitor that contains the window's centre point via GLFW:
-   ```
-   glfwGetWindowPos/Size → window centre → glfwGetMonitors workarea intersection → glfwGetVideoMode.refreshRate
-   ```
-2. The detected rate is validated to **30–350 Hz** (rounded to nearest integer). Values outside this range are clamped.
-3. The validated rate is written to both `fps_clickable` and `fps_settings_open`.
-4. Detection fires on:
-   - Plugin initialization (after GLFW window creation)
-   - User toggling `auto_detect_refresh` from off → on
-   - `WM_DISPLAYCHANGE` Windows message (resolution change, refresh rate change, monitor hot-plug)
-   - **Reset All Settings** button
-5. `WM_DISPLAYCHANGE` is a low-frequency system event. It does **not** fire on window moves, DPI changes, or regular painting — no polling overhead.
+```
+glfwGetWindowPos / Size -> window center -> glfwGetMonitors workarea intersection -> glfwGetVideoMode.refreshRate
+```
+
+The result is rounded to the nearest integer, clamped to `30`–`350` Hz, and written to both `fps_clickable` and `fps_settings_open`.
+
+Detection runs at plugin initialization (after creating the GLFW window), when toggling `auto_detect_refresh` on, on `Reset All Settings`, and on `WM_DISPLAYCHANGE` (resolution, refresh rate, or monitor hot-plug events). Using `WM_DISPLAYCHANGE` avoids polling and does not trigger on window drags or regular repaints.
 
 ### Framerate Limiter Implementation
 
-The limiter runs after `glfwSwapBuffers`:
-
-1. Calculate effective target FPS from priority rules.
-2. Compute `remaining = last_frame_time + (1.0 / target_fps) - now`.
-3. Sleep the entire remaining time via `SetWaitableTimer` + `WaitForSingleObject`.
+After `glfwSwapBuffers`, the limiter computes the remaining frame budget (`remaining = last_frame_time + (1.0 / target_fps) - now`) and sleeps using a waitable timer:
 
 ```c
 if (remaining > 0.0 && g_frame_timer != NULL) {
@@ -72,126 +60,83 @@ if (remaining > 0.0 && g_frame_timer != NULL) {
 }
 ```
 
-`g_last_frame_time` is reset to the actual wall-clock time after the wait, so any late-wake jitter (typically < 1 ms) does not accumulate into subsequent frames. For an overlay, the sub-millisecond precision of a high-resolution waitable timer is generally sufficient without additional spin-waiting; the marginal jitter is unlikely to be perceptible at typical overlay FPS targets.
-
-**Preemption behaviour**: If a high-priority process preempts the CPU during the wait, the thread may wake past the deadline. `g_last_frame_time` resets to the actual time, so the next frame's deadline is based on the current wall clock — late-wake error does not propagate.
+After waiting, `g_last_frame_time` is reset to the current wall-clock time so late wakeups (from OS scheduling or preemption) do not accumulate drift into subsequent frames. Sub-millisecond wakeup jitter from a high-resolution waitable timer is small enough for an overlay that no busy-spin loop is needed.
 
 ### Hidden Window Low-Power Mode
 
-When the overlay is hidden (user clicked X), the render loop calls `glfwWaitEventsTimeout(0.05)` — processes OS messages and sleeps up to 50 ms. CPU usage drops to near zero while still responding promptly to the Show Window hotkey (WM_HOTKEY delivered by the kernel even during `glfwWaitEvents`).
+When the overlay is hidden via `X`, the render loop calls `glfwWaitEventsTimeout(0.05)` instead of rendering frames, sleeping up to 50 ms while still processing OS messages and kernel-delivered `WM_HOTKEY` events.
 
 ---
 
 ## Global Hotkeys (RegisterHotKey)
 
-### Overview
+### Why RegisterHotKey Replaced WH_KEYBOARD_LL
 
-Two global hotkeys (Toggle Passthrough and Show Window) are configurable in the Settings panel. The primary mechanism is `RegisterHotKey` with `MOD_NOREPEAT`, delivering `WM_HOTKEY` directly to the window procedure. This replaces the previous `WH_KEYBOARD_LL` hook on the render thread, which could cause system-wide input lag at low FPS on some configurations.
+Earlier versions used a `WH_KEYBOARD_LL` hook on the render thread. When the frame limiter put the render thread to sleep, `CallNextHookEx` could stall until the next frame wake-up, causing system-wide keyboard lag at low FPS.
 
-### WH_KEYBOARD_LL Limitations
+The current implementation uses `RegisterHotKey` with `MOD_NOREPEAT` so `WM_HOTKEY` is delivered asynchronously via the window message queue regardless of render thread sleep state.
 
-The old implementation installed a `WH_KEYBOARD_LL` hook on the render thread. When the frame limiter put the render thread to sleep, the hook chain could be blocked — `CallNextHookEx` might not execute until the render thread woke up. On affected systems, this could cause noticeable input lag for other applications.
+### Slot State and Registration
 
-`RegisterHotKey` mitigates this: the kernel delivers `WM_HOTKEY` asynchronously via the message queue, with effectively no measurable latency on typical systems and no dependency on the render thread being awake.
+There are two logical hotkey slots (`Toggle Passthrough` and `Show Window`). Each slot has a canonical Win32 hotkey ID (`100` / `101`) and a staging ID (`102` / `103`). Per-slot runtime state tracks:
 
-### Implementation
+- Whether a hotkey is currently registered
+- Which Win32 ID (`canonical` or `staging`) currently owns the registration
+- The last `GetLastError()` code from a failed registration
+- Whether a saved binding was rejected by validation rules
 
-```c
-static bool register_one_hotkey(HWND hwnd, int id, int vk, int mods) {
-    if (vk == 0 || hwnd == NULL) return false;
-    UINT fsModifiers = (UINT)mods | MOD_NOREPEAT;
-    return RegisterHotKey(hwnd, (int)id, fsModifiers, (UINT)vk) != 0;
-}
-```
+When `WM_HOTKEY` matches a registered slot's active ID, it sets the corresponding render-thread flag via `InterlockedExchange`, which the render loop checks once per frame.
 
-- **`MOD_NOREPEAT`**: The hotkey fires once per press, no auto-repeat spam.
-- Two hotkey slots: `HOTKEY_ID_TOGGLE` (100) and `HOTKEY_ID_SHOW` (101).
-- Two staging slots (102, 103) for atomic re-registration.
+### Binding Rules and User Feedback
 
-### WM_HOTKEY Handler
+Valid bindings require at least one of `MOD_CONTROL`, `MOD_ALT`, or `MOD_SHIFT`. `MOD_WIN` (reserved by Windows) and `VK_F12` (reserved for the debugger) are rejected, and both slots cannot share the same binding. A virtual key of `0` represents an unbound slot. Saved bindings that violate these rules are flagged as rejected rather than registered.
 
-In `overlay_window_proc`:
+Registration errors record the raw API name and Win32 error code in the log, while the settings UI maps common codes (such as `ERROR_HOTKEY_ALREADY_REGISTERED`, `1409`) to localized explanations alongside the numeric code.
 
-```c
-if (msg == WM_HOTKEY) {
-    int id = (int)wParam;
-    if (id == HOTKEY_ID_TOGGLE) {
-        InterlockedExchange(&g_hotkey_toggle_passthrough, 1);
-        return 0;
-    } else if (id == HOTKEY_ID_SHOW) {
-        InterlockedExchange(&g_hotkey_show_window, 1);
-        return 0;
-    }
-}
-```
+### Replacement Keeps the Old Working Binding
 
-Volatile flags (`g_hotkey_toggle_passthrough`, `g_hotkey_show_window`) are checked on the render thread each frame. `InterlockedExchange` provides cross-thread visibility without a mutex on x86/x64 architectures.
+Hotkey capture converts the pressed `ImGuiKey` and active modifiers into a Win32 VK/modifier pair, validates it, and calls `replace_registered_hotkey(slot, vk, mods)`:
 
-### Conflict Detection
+1. If the slot already has an active shortcut, the new binding is registered under the slot's staging ID first while the old ID remains registered.
+2. Only if the new `RegisterHotKey` call succeeds is the old ID unregistered and `current_id` updated.
+3. If it fails, the old registration, `current_id`, and saved config stay intact, and only the error state is updated.
 
-On initialization, `register_all_hotkeys()` attempts to register both hotkeys. If either `RegisterHotKey` call fails (returns FALSE — the key is already owned by another process), `g_hotkey_conflict_on_init` is set to `true`. On the **first frame** after `g_first_frame` transitions to false, the settings panel auto-opens with a warning. This only happens on the very first launch — not during gameplay when a hotkey might be temporarily occupied.
+Re-entering the already active combination is a no-op. `Reset All Settings` unregisters both slots and re-registers defaults through the same path. Unregistration clears both canonical and staging IDs to avoid leaked registrations.
 
-### Hotkey Editor
+### Recovery Safety Invariants
 
-The Settings panel includes an interactive hotkey capture widget:
+To keep the overlay from getting stuck in an unrecoverable state:
 
-1. User clicks the hotkey button → capture mode activates.
-2. ImGui's `IsKeyPressed()` iterates over `ImGuiKey_NamedKey_BEGIN..END` to find the pressed key.
-3. Modifier state (`Ctrl`/`Shift`/`Alt`/`Win`) is read from `ImGuiIO::KeyCtrl/KeyShift/KeyAlt/KeySuper`.
-4. `ImGuiKey` is mapped to Win32 VK via bidirectional lookup tables.
-5. `ImGui::GetKeyName()` formats the display string.
-6. On capture, `unregister_all_hotkeys()` + `register_all_hotkeys()` re-registers with the new key.
-
-**ImGuiKey ↔ VK mapping**:
-- Letters: `ImGuiKey_A + (vk - 'A')`, digits: `ImGuiKey_0 + (vk - '0')`, F-keys: `ImGuiKey_F1 + (vk - VK_F1)`
-- Punctuation/special keys: individual switch cases (Space, Enter, Tab, arrows, brackets, etc.)
-- Reverse mapping uses the same tables in the opposite direction.
-
-### Atomic Re-registration
-
-When the user changes a hotkey, the code first registers the new key on a **staging ID**, then unregisters the old active ID:
-
-```c
-static bool replace_registered_hotkey(HWND hwnd, int active_id, int staging_id,
-                                      int vk, int mods) {
-    if (vk == 0) return false;
-    if (!register_one_hotkey(hwnd, staging_id, vk, mods)) return false;
-    UnregisterHotKey(hwnd, active_id);
-    return true;
-}
-```
-
-This avoids a gap where the old hotkey is unregistered before the new one is registered, though neither registration is atomic with respect to system-wide hotkey state.
+- If `Toggle Passthrough` is unavailable at startup, `mouse_passthrough` is forced off before window attributes are applied, persisted as off, and its checkbox is disabled with a red notice.
+- If `Show Window` is unavailable, `X` and window-close requests are blocked. If a hidden state is ever detected without a registered `Show Window` shortcut, the window is restored and `Settings` opens.
+- On any startup hotkey failure, `Settings` opens automatically on the first frame, and the per-slot red status remains visible until fixed.
+- Failed hotkey changes keep the previous working binding active.
 
 ### Config Persistence
 
-```
-hotkey_toggle_vk=80   (0x50 = 'P')
-hotkey_toggle_mods=3  (MOD_CONTROL | MOD_SHIFT)
-hotkey_show_vk=72     (0x48 = 'H')
+Hotkey settings are saved in the same config file and restored to defaults by `Reset All Settings`:
+
+```ini
+hotkey_toggle_vk=80    # 0x50 ('P')
+hotkey_toggle_mods=3   # MOD_CONTROL | MOD_SHIFT
+hotkey_show_vk=72      # 0x48 ('H')
 hotkey_show_mods=3
 ```
-
-Saved/loaded alongside all other settings. Reset All Settings restores defaults.
 
 ---
 
 ## High-Resolution Frame Timer
 
-### Primary Path (Windows 10 1803+)
+On Windows 10 1803+, the frame limiter creates a high-resolution waitable timer:
 
 ```c
 g_frame_timer = CreateWaitableTimerExW(NULL, NULL,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 ```
 
-- **No global side effects** — does not change the system timer resolution.
-- Sub-millisecond precision.
-- This works on the vast majority of Windows installations.
+This provides sub-millisecond wakeup accuracy without altering the global system timer resolution.
 
-### Fallback Path (Older Windows)
-
-If `CreateWaitableTimerExW` returns NULL:
+On older Windows builds where `CreateWaitableTimerExW` returns `NULL`, it falls back to a standard `CreateWaitableTimer` paired with `timeBeginPeriod(1)`:
 
 ```c
 g_frame_timer = CreateWaitableTimer(NULL, TRUE, NULL);
@@ -200,63 +145,29 @@ g_using_time_period = true;
 atexit(cleanup_time_period);
 ```
 
-- `timeBeginPeriod(1)` raises the system-wide timer resolution to ~1 ms.
-- `atexit(cleanup_time_period)` ensures `timeEndPeriod(1)` is called even on abnormal program exit (crash, `abort()`, etc.).
-- Normal shutdown also calls `cleanup_time_period()` via `overlay_window_shutdown()`.
-
-### Last-Resort Sleep() Fallback
-
-If **both** `CreateWaitableTimerExW` and `CreateWaitableTimer` fail (extremely unlikely):
-
-```c
-DWORD sleep_ms = (DWORD)(remaining * 1000.0);
-if (sleep_ms > 0) { Sleep(sleep_ms); }
-```
-
-On systems with `timeBeginPeriod(1)` active this gives ~1 ms granularity; without it, ~15.6 ms. This path exists as a defensive fallback — in practice, `CreateWaitableTimer` is expected to succeed on nearly all supported Windows versions.
-
-### Why Not Sleep()
-
-`Sleep(n)` has ~15.6 ms granularity by default, which is too coarse for framerate limiting (e.g., 60 FPS = 16.67 ms per frame). `timeBeginPeriod(1)` improves `Sleep()` to ~1 ms, but it's a system-wide setting that affects all applications and can increase power consumption. The waitable timer approach helps avoid this trade-off on modern Windows (10 1803+).
+`cleanup_time_period()` runs both in `overlay_window_shutdown()` and via `atexit()` to restore `timeEndPeriod(1)` on abnormal exits. If both timer creation calls fail, the limiter falls back to `Sleep((DWORD)(remaining * 1000.0))`. Plain `Sleep()` without `timeBeginPeriod(1)` only has ~15.6 ms granularity, which is too coarse for 60+ FPS limiting.
 
 ---
 
 ## GPU Driver VSync Busy-Wait
 
-When VSync is enabled (`glfwSwapInterval(1)`), the CPU waits in `glfwSwapBuffers` for the GPU's vertical blank interval. Some GPU drivers (notably NVIDIA and AMD) may implement this wait as a **busy-loop** rather than an interrupt-based sleep, which can cause:
+With VSync enabled (`glfwSwapInterval(1)`), `glfwSwapBuffers` waits for vertical blank. Some NVIDIA and AMD drivers implement this wait as a spin-loop instead of an interrupt sleep, which can peg one CPU core near 100% at high refresh rates (e.g., 144 Hz), especially when the frame GPU workload is minimal. Turning VSync off (`glfwSwapInterval(0)`) and letting the waitable timer limiter pace frames keeps CPU usage low between frames.
 
-- CPU usage near 100% of one core at high refresh rates (e.g., 144 Hz).
-- The effect tends to be more noticeable for applications like overlays that have minimal GPU work per frame.
-
-Setting `glfwSwapInterval(0)` (VSync off) and using the frame limiter instead typically avoids this. The limiter uses an OS waitable timer that puts the thread to sleep, generally consuming low CPU between frames.
+---
 
 ## glfwSetWindowAttrib Wrapper
 
-The GLFW upstream function `_glfwSetWindowMousePassthroughWin32` calls expensive Win32 API functions (`SetWindowLongPtr`, `SetWindowPos`, `SetLayeredWindowAttributes`) every frame, even when the attribute hasn't changed. This was costing ~70 µs per frame at 144 Hz (redundant work on these specific systems, though not the dominant CPU consumer — the GPU driver vsync busy-wait was the larger factor).
+GLFW's `_glfwSetWindowMousePassthroughWin32` invokes `SetWindowLongPtr`, `SetWindowPos`, and `SetLayeredWindowAttributes` on every call even when the attribute value has not changed, costing roughly 70 us per frame at 144 Hz.
 
-### Solution
-
-A header-only wrapper macro in `src/glfw_attrib_wrapper.h`:
+`src/glfw_attrib_wrapper.h` redirects `glfwSetWindowAttrib` via a macro:
 
 ```c
 #define glfwSetWindowAttrib OverlayGlfwSetWindowAttrib
 ```
 
-`OverlayGlfwSetWindowAttrib` uses an `unordered_map<AttribKey, int>` cache to track the last-set value for each `(window, attrib)` pair. If the value hasn't changed, the call is skipped.
+`OverlayGlfwSetWindowAttrib` (`src/glfw_attrib_wrapper.cpp`) caches the last-set value per `(window, attrib)` in an `unordered_map<AttribKey, int>` for `GLFW_MOUSE_PASSTHROUGH` and `GLFW_FLOATING`, skipping redundant Win32 calls. All other attributes pass straight through. `src/imgui_impl_glfw_overlay.cpp` includes this header before including the upstream ImGui GLFW backend, requiring no edits to the GLFW submodule.
 
-### Coverage
-
-Only two attributes are cached: `GLFW_MOUSE_PASSTHROUGH` and `GLFW_FLOATING`. Other attributes pass through unchanged.
-
-Statistics (skipped/passed/ratio) are logged every 10 seconds when `debug_show_fps` is enabled.
-
-### Files
-
-- `src/glfw_attrib_wrapper.h` — macro + function declaration
-- `src/glfw_attrib_wrapper.cpp` — cache implementation
-- `src/imgui_impl_glfw_overlay.cpp` — includes the wrapper, then `#include`s the original backend
-
-No changes to the GLFW submodule required.
+When `debug_show_fps` is enabled, skip/pass statistics are logged every 10 seconds.
 
 ---
 
@@ -264,25 +175,36 @@ No changes to the GLFW submodule required.
 
 ```
 [Mumble main thread]                [Render thread]
-  callbacks --> speaking_users (mutex) <-- poll callback (read only)
+  callbacks --> speaking_users (lock) <-- poll callback (read only)
   MumbleAPI allowed                  MumbleAPI forbidden
 ```
 
-- **Main thread**: Runs Mumble callbacks (`onUserTalkingStateChanged`, etc.), writes to `speaking_users` under a mutex.
-- **Render thread**: Owns the GLFW window and ImGui context. Polls `speaking_users` (read-only, mutex held briefly). Must not call Mumble API (thread-safety restriction).
-- **Config persistence**: Saved to `%APPDATA%\Mumble\SpeakingOverlay.cfg` on every settings change and at shutdown. Loaded on startup with backward compatibility for old config keys.
+The Mumble main thread handles plugin callbacks (`onUserAdded`, `onUserTalkingStateChanged`, `onChannelEntered`, `onUserRemoved`, etc.) and updates `speaking_users` under an SRW lock. Each user record tracks join sequence, current channel, active state, whether the user has ever spoken, the monotonic millisecond start time of the current speech episode, and the end time of the last episode.
+
+The render thread owns the GLFW window and ImGui context. Because Mumble API calls are restricted to the main thread, the renderer reads a snapshot via `speaking_users_get_visible` under the same lock without freeing records or maintaining separate timestamp arrays.
+
+Visibility mode is decoupled from record retention:
+- `SU_MODE_ALL` returns all named users.
+- `SU_MODE_ACTIVE_ONLY` returns users in non-passive speaking states.
+- `SU_MODE_RECENT` returns active users plus users who actually spoke and stopped within the timeout.
+
+Timeouts hide users from view without deleting their records; records are only freed by `speaking_users_remove`, `speaking_users_clear` (disconnect), or `speaking_users_destroy`. `TALKING_MUTED` counts as active for sorting and timeout checks and is rendered with a distinct muted style.
+
+Ordering places active speakers first (most recent speech-episode start on top), followed by stopped speakers (most recent stop first), then users who have never spoken (by join order) with deterministic tie-breaking. Both the poll buffer and renderer snapshots use `OVERLAY_MAX_POLL_USERS` (`1024`), independent of `max_visible_speakers` (`1`–`64`).
+
+Settings are persisted to `%APPDATA%\Mumble\SpeakingOverlay.cfg` on every UI change and at shutdown, with migration handling for legacy config keys.
 
 ### Source Files
 
 | File | Purpose |
 |---|---|
-| `src/plugin.c` | Mumble plugin entry point, callbacks, main/render thread management |
-| `src/overlay_window.c` | GLFW window, ImGui rendering, settings panel, frame limiter, hotkey system (RegisterHotKey) |
-| `src/overlay_window.h` | Config struct, public API |
-| `src/speaking_users.c` | Thread-safe speaking user list (mutex-protected) |
+| `src/plugin.c` | Mumble plugin entry point, callbacks, main/render thread lifecycle |
+| `src/overlay_window.c` | GLFW window, ImGui UI, settings panel, frame limiter, `RegisterHotKey` integration |
+| `src/overlay_window.h` | Config struct and public window API |
+| `src/speaking_users.c` | Thread-safe speaking user store |
 | `src/speaking_users.h` | Speaking user API |
 | `src/render_thread.c` | Render thread loop |
 | `src/render_thread.h` | Render thread API |
-| `src/glfw_attrib_wrapper.h` | GLFW attrib dedup macro |
-| `src/glfw_attrib_wrapper.cpp` | GLFW attrib dedup cache |
-| `src/imgui_impl_glfw_overlay.cpp` | ImGui GLFW backend (includes wrapper) |
+| `src/glfw_attrib_wrapper.h` | `glfwSetWindowAttrib` dedup macro |
+| `src/glfw_attrib_wrapper.cpp` | Attribute cache implementation |
+| `src/imgui_impl_glfw_overlay.cpp` | ImGui GLFW backend wrapper |
