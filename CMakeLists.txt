@@ -9,7 +9,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(SpeakingUsersOverlay
-    VERSION "1.0.0"
+    VERSION "0.2.0"
     DESCRIPTION "Mumble plugin: overlay window showing currently speaking users"
     LANGUAGES C CXX
 )
