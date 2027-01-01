@@ -35,7 +35,8 @@ typedef struct {
     float window_scale;       /* content scale factor (0.25 – 4.0) */
     bool  mouse_passthrough;  /* whether clicks pass through the main overlay (not settings) */
     bool  always_on_top;      /* window stays on top of others */
-    int   max_visible_speakers; /* max "recent" speakers shown at top before scroll */
+    int   max_visible_speakers; /* pinned roster size before "More" */
+    bool  fixed_speaker_order;  /* no replacement: keep stable first-seen order */
     bool  dangerous_alpha_allowed; /* allow alpha below 0.2 */
     bool  show_all_users;       /* always show all known users (never prune) */
     bool  show_recent_speakers; /* show recently-speaking users dimmed (only when !show_all_users) */
@@ -77,7 +78,9 @@ typedef int (*overlay_poll_speakers_fn)(void *userdata,
                                         /* out: */ uint32_t *user_ids,
                                         /* out: */ char (*names)[128],
                                         /* out: */ int *states,
-                                        int max_count);
+                                        /* out: */ uint64_t *activity_ms,
+                                        int max_count,
+                                        /* out: */ uint64_t *next_deadline_ms);
 
 /*
  * Log callback — called by the overlay window to report errors/warnings.
@@ -98,6 +101,21 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata);
  * Thread-safe: only sets a flag, read by the render thread.
  */
 void overlay_window_request_show(void);
+
+/*
+ * Update whether Mumble is synchronized to a server. Thread-safe: only sets
+ * an atomic flag read by the render thread. When false, the main panel shows
+ * a localized not-connected placeholder instead of the speaker list.
+ */
+void overlay_window_set_connected(bool connected);
+
+/*
+ * Wake the render thread so it redraws (and re-evaluates deadlines) even while
+ * the event-driven loop is suspended. Thread-safe; call after Mumble callback
+ * state changes or when requesting show/reset. May be called before the window
+ * has finished initialising.
+ */
+void overlay_window_request_redraw(void);
 
 /*
  * Request the overlay window position to be reset to defaults.

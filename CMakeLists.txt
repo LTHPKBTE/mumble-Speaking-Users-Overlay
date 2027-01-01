@@ -3,8 +3,9 @@
 # Overlay window showing currently speaking Mumble users.
 #
 # Dependencies (git submodules):
-#   3rdparty/cimgui  -- Dear ImGui C binding
-#   3rdparty/glfw    -- GLFW library
+#   3rdparty/cimgui   -- Dear ImGui C binding
+#   3rdparty/glfw     -- GLFW library
+#   3rdparty/freetype -- FreeType font rasterizer (built as a static library)
 
 cmake_minimum_required(VERSION 3.16)
 
@@ -34,6 +35,25 @@ set(CIMGUI_ROOT   "${CMAKE_SOURCE_DIR}/3rdparty/cimgui")
 set(IMGUI_ROOT    "${CIMGUI_ROOT}/imgui")
 set(IMGUI_BACKEND "${IMGUI_ROOT}/backends")
 set(GLFW_ROOT     "${CMAKE_SOURCE_DIR}/3rdparty/glfw")
+set(FREETYPE_ROOT "${CMAKE_SOURCE_DIR}/3rdparty/freetype")
+
+# ============================================================
+# FreeType (static, no external codec or shaping dependencies)
+# ============================================================
+if(NOT EXISTS "${FREETYPE_ROOT}/CMakeLists.txt")
+    message(FATAL_ERROR "FreeType not found. Ensure 3rdparty/freetype submodule is initialised.")
+endif()
+
+# Keep this dependency private to the build: the plugin ships no FreeType DLL.
+set(BUILD_SHARED_LIBS OFF)
+set(FT_DISABLE_ZLIB    ON  CACHE BOOL "" FORCE)
+set(FT_DISABLE_BZIP2   ON  CACHE BOOL "" FORCE)
+set(FT_DISABLE_PNG     ON  CACHE BOOL "" FORCE)
+set(FT_DISABLE_HARFBUZZ ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_BROTLI  ON  CACHE BOOL "" FORCE)
+set(FT_ENABLE_ERROR_STRINGS OFF CACHE BOOL "" FORCE)
+set(SKIP_INSTALL_ALL   ON  CACHE BOOL "" FORCE)
+add_subdirectory(${FREETYPE_ROOT} EXCLUDE_FROM_ALL)
 
 # ============================================================
 # GLFW
@@ -80,6 +100,7 @@ set(CIMGUI_BACKENDS
     ${CMAKE_SOURCE_DIR}/src/imgui_impl_glfw_overlay.cpp
     ${CMAKE_SOURCE_DIR}/src/glfw_attrib_wrapper.cpp
     ${IMGUI_BACKEND}/imgui_impl_opengl3.cpp
+    ${IMGUI_ROOT}/misc/freetype/imgui_freetype.cpp
 )
 
 add_library(cimgui STATIC
@@ -101,11 +122,16 @@ target_include_directories(cimgui PRIVATE
 
 target_link_libraries(cimgui PUBLIC
     ${GLFW_LIBRARIES}
+    freetype
 )
 
 target_compile_definitions(cimgui PUBLIC
     CIMGUI_USE_GLFW
     CIMGUI_USE_OPENGL3
+    IMGUI_ENABLE_FREETYPE
+    # cimgui's generated binding exposes the stb loader symbol unconditionally.
+    # ImGui explicitly supports compiling both; FreeType remains the default.
+    IMGUI_ENABLE_STB_TRUETYPE
     IMGUI_DISABLE_DEMO_WINDOWS
 )
 
@@ -125,16 +151,22 @@ target_compile_features(cimgui PUBLIC cxx_std_11)
 add_library(plugin SHARED
     src/plugin.c
     src/speaking_users.c
+    src/display_order.c
+    src/inspect_hold.c
     src/overlay_window.c
     src/render_thread.c
+    src/monotonic_clock.c
 )
 
 # Force C++ compilation (MumblePlugin.h requires C++)
 set_source_files_properties(
     src/plugin.c
     src/speaking_users.c
+    src/display_order.c
+    src/inspect_hold.c
     src/overlay_window.c
     src/render_thread.c
+    src/monotonic_clock.c
     PROPERTIES LANGUAGE CXX
 )
 
@@ -177,12 +209,18 @@ if(OVERLAY_BUILD_STANDALONE)
         src/overlay_window.c
         src/render_thread.c
         src/speaking_users.c
+        src/display_order.c
+        src/inspect_hold.c
+        src/monotonic_clock.c
     )
     set_source_files_properties(
         test/test_standalone.c
         src/overlay_window.c
         src/render_thread.c
         src/speaking_users.c
+        src/display_order.c
+        src/inspect_hold.c
+        src/monotonic_clock.c
         PROPERTIES LANGUAGE CXX
     )
     target_include_directories(overlay_test PRIVATE
@@ -218,4 +256,28 @@ if(BUILD_TESTING)
     target_include_directories(speaking_users_test PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_definitions(speaking_users_test PRIVATE _CRT_SECURE_NO_WARNINGS)
     add_test(NAME speaking_users COMMAND speaking_users_test)
+
+    add_executable(display_order_test
+        test/test_display_order.c
+        src/display_order.c
+    )
+    set_source_files_properties(
+        test/test_display_order.c
+        src/display_order.c
+        PROPERTIES LANGUAGE CXX
+    )
+    target_include_directories(display_order_test PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    add_test(NAME display_order COMMAND display_order_test)
+
+    add_executable(inspect_hold_test
+        test/test_inspect_hold.c
+        src/inspect_hold.c
+    )
+    set_source_files_properties(
+        test/test_inspect_hold.c
+        src/inspect_hold.c
+        PROPERTIES LANGUAGE CXX
+    )
+    target_include_directories(inspect_hold_test PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    add_test(NAME inspect_hold COMMAND inspect_hold_test)
 endif()

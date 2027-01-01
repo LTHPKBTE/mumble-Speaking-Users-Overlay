@@ -16,6 +16,7 @@
 #include "speaking_users.h"
 #include "overlay_window.h"
 #include "render_thread.h"
+#include "monotonic_clock.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,8 +84,11 @@ static int overlay_poll_speakers(void *userdata,
                                  uint32_t *user_ids,
                                  char (*names)[128],
                                  int *states,
-                                 int max_count) {
+                                 uint64_t *activity_ms,
+                                 int max_count,
+                                 uint64_t *next_deadline_ms) {
     (void)userdata;
+    if (next_deadline_ms != NULL) *next_deadline_ms = 0;
 
     speaking_user_t buffer[OVERLAY_MAX_POLL_USERS];
     /* Use const pointer to avoid copying the entire config struct every frame */
@@ -103,8 +107,9 @@ static int overlay_poll_speakers(void *userdata,
     if (timeout < 1) timeout = 30;
 
     /* Query only: visibility rules and timeouts never delete user records. */
+    uint64_t now_ms = monotonic_now_ms();
     count = speaking_users_get_visible(buffer, OVERLAY_MAX_POLL_USERS, mode,
-                                       (uint64_t)GetTickCount64(), timeout);
+                                       now_ms, timeout);
 
     if (count > max_count) count = max_count;
 
@@ -129,6 +134,23 @@ static int overlay_poll_speakers(void *userdata,
         strncpy(names[i], buffer[i].name, 127);
         names[i][127] = '\0';
         states[i] = (int)buffer[i].state;
+        if (activity_ms != NULL) {
+            /* Active rows report when this episode started (also the debounce
+             * episode token); passive rows report when they last stopped. */
+            if (buffer[i].state != SU_PASSIVE) {
+                activity_ms[i] = buffer[i].speech_started_ms;
+            } else {
+                activity_ms[i] = buffer[i].ever_spoke ? buffer[i].last_spoke_ms : 0;
+            }
+        }
+    }
+
+    /* In recent mode only stopped speakers age out. Report the earliest expiry
+     * among the rows actually visible after channel filtering, so the renderer
+     * can wake exactly when that row must disappear. Active speakers never
+     * expire, and all-users/active-only views have no expiry deadline. */
+    if (mode == SU_MODE_RECENT && next_deadline_ms != NULL) {
+        *next_deadline_ms = speaking_users_next_recent_expiry(buffer, count, now_ms, timeout);
     }
     return count;
 }
@@ -149,18 +171,21 @@ mumble_error_t mumble_init(mumble_plugin_id_t id) {
     g_active_connection = -1;
     g_local_channel_id  = -1;
     g_mumble_logging_enabled = true;
+    overlay_window_set_connected(false);
 
-    /* Check if we are already connected to a server (plugin loaded after connection).
-     * This allows the overlay to appear immediately without waiting for a new connection. */
+    /* Check if we are already synchronized to a server (plugin loaded after
+     * connecting). Otherwise the panel opens with the not-connected placeholder. */
+    bool already_synced = false;
     mumble_connection_t existing_conn;
     mumble_error_t err = g_api.getActiveServerConnection(g_plugin_id, &existing_conn);
     if (err == MUMBLE_STATUS_OK) {
         bool synced = false;
         err = g_api.isConnectionSynchronized(g_plugin_id, existing_conn, &synced);
         if (err == MUMBLE_STATUS_OK && synced) {
+            already_synced = true;
             g_active_connection = existing_conn;
 
-            PLUGIN_LOGF("Already connected to server (conn=%d) – starting overlay",
+            PLUGIN_LOGF("Already connected to server (conn=%d) – loading users",
                      (int)existing_conn);
 
             /* Enumerate all users already on the server */
@@ -172,32 +197,36 @@ mumble_error_t mumble_init(mumble_plugin_id_t id) {
                 if (uerr == MUMBLE_STATUS_OK && users != NULL) {
                     for (size_t i = 0; i < user_count; i++) {
                         const char *name = fetch_user_name(existing_conn, users[i], name_buf, sizeof(name_buf));
-                        speaking_users_upsert(users[i], name, SU_PASSIVE, (uint64_t)GetTickCount64());
+                        speaking_users_upsert(users[i], name, SU_PASSIVE, monotonic_now_ms());
                     }
                     sync_all_user_channels(existing_conn, users, user_count);
                     g_api.freeMemory(g_plugin_id, users);
                 }
                 sync_local_channel(existing_conn);
             }
-
-            if (!render_thread_is_running()) {
-                /* Pass NULL — overlay will load saved config from disk */
-                int rc = render_thread_start(NULL, overlay_poll_speakers, NULL);
-                if (rc != 0) {
-                    PLUGIN_LOG_ERRORF("Failed to start render thread for existing connection (rc=%d)", rc);
-                } else {
-                    /* Sync logging flag from overlay config (now loaded from disk) */
-                    overlay_config_t loaded_cfg;
-                    overlay_window_get_config(&loaded_cfg);
-                    g_mumble_logging_enabled = loaded_cfg.mumble_logging_enabled;
-                    PLUGIN_LOG("Overlay window started for existing connection");
-                }
-            }
+            overlay_window_set_connected(true);
         }
-    } else {
-        /* No active connection – normal cold-start, render thread will be
-         * started in mumble_onServerSynchronized. */
-        PLUGIN_LOG("No active connection on init – waiting for server connect");
+    }
+
+    if (!already_synced) {
+        PLUGIN_LOG("No synchronized server on init – showing not-connected placeholder");
+    }
+
+    /* The render thread lives for the whole plugin lifetime, including while
+     * disconnected and during server transitions. It is stopped only by
+     * mumble_shutdown, not by leaving a server. */
+    if (!render_thread_is_active()) {
+        /* Pass NULL — overlay will load saved config from disk */
+        int rc = render_thread_start(NULL, overlay_poll_speakers, NULL);
+        if (rc != 0) {
+            PLUGIN_LOG_ERRORF("Failed to start render thread on init (rc=%d)", rc);
+        } else {
+            /* Sync logging flag from overlay config (now loaded from disk) */
+            overlay_config_t loaded_cfg;
+            overlay_window_get_config(&loaded_cfg);
+            g_mumble_logging_enabled = loaded_cfg.mumble_logging_enabled;
+            PLUGIN_LOG("Overlay window started");
+        }
     }
 
     return MUMBLE_STATUS_OK;
@@ -206,10 +235,9 @@ mumble_error_t mumble_init(mumble_plugin_id_t id) {
 void mumble_shutdown(void) {
     PLUGIN_LOG_ERROR("SpeakingUsersOverlay: Plugin shutting down");
 
-    /* Stop render thread first (this triggers overlay_window_shutdown which saves config) */
-    if (render_thread_is_running()) {
-        render_thread_stop();
-    }
+    /* Stop render thread first, including when it is still initialising. This
+     * triggers overlay_window_shutdown which saves config. */
+    render_thread_stop();
 
     speaking_users_destroy();
 
@@ -284,17 +312,19 @@ uint32_t mumble_deactivateFeatures(uint32_t features) {
 
 void mumble_onServerConnected(mumble_connection_t connection) {
     g_active_connection = connection;
+    /* User data is not available until synchronization completes. Keep the
+     * panel open and show the placeholder during the transition. */
+    overlay_window_set_connected(false);
 
-    PLUGIN_LOGF("Connected to server (conn=%d)", (int)connection);
+    PLUGIN_LOGF("Connected to server (conn=%d) – waiting for synchronization", (int)connection);
 }
 
 void mumble_onServerDisconnected(mumble_connection_t connection) {
     PLUGIN_LOGF("Disconnected from server (conn=%d)", (int)connection);
 
-    /* Stop render thread (this triggers overlay_window_shutdown which saves config) */
-    if (render_thread_is_running()) {
-        render_thread_stop();
-    }
+    /* Keep the render thread and its window alive. Only the server-specific
+     * user data is cleared; the panel switches to the not-connected placeholder. */
+    overlay_window_set_connected(false);
     speaking_users_clear();
 
     g_active_connection = -1;
@@ -315,7 +345,7 @@ void mumble_onServerSynchronized(mumble_connection_t connection) {
         if (err == MUMBLE_STATUS_OK && users != NULL) {
             for (size_t i = 0; i < user_count; i++) {
                 const char *name = fetch_user_name(connection, users[i], name_buf, sizeof(name_buf));
-                speaking_users_upsert(users[i], name, SU_PASSIVE, (uint64_t)GetTickCount64());
+                speaking_users_upsert(users[i], name, SU_PASSIVE, monotonic_now_ms());
             }
             sync_all_user_channels(connection, users, user_count);
             g_api.freeMemory(g_plugin_id, users);
@@ -323,8 +353,12 @@ void mumble_onServerSynchronized(mumble_connection_t connection) {
         sync_local_channel(connection);
     }
 
-    /* Start render thread when we first connect */
-    if (!render_thread_is_running()) {
+    /* Users are populated: replace the placeholder with the live speaker list. */
+    overlay_window_set_connected(true);
+
+    /* Normally the render thread has been running since mumble_init. Retry here
+     * if its initial startup failed. */
+    if (!render_thread_is_active()) {
         /* Pass NULL — overlay will load saved config from disk */
         int rc = render_thread_start(NULL, overlay_poll_speakers, NULL);
         if (rc != 0) {
@@ -354,7 +388,8 @@ void mumble_onUserTalkingStateChanged(mumble_connection_t connection,
         default:                     st = SU_PASSIVE;      break;
     }
 
-    speaking_users_upsert(userID, name, st, (uint64_t)GetTickCount64());
+    speaking_users_upsert(userID, name, st, monotonic_now_ms());
+    overlay_window_request_redraw();
 }
 
 void mumble_onUserAdded(mumble_connection_t connection, mumble_userid_t userID) {
@@ -362,10 +397,11 @@ void mumble_onUserAdded(mumble_connection_t connection, mumble_userid_t userID) 
     char name_buf[128];
     const char *name = fetch_user_name(connection, userID, name_buf, sizeof(name_buf));
     if (name != NULL && name[0] != '\0') {
-        speaking_users_upsert(userID, name, SU_PASSIVE, (uint64_t)GetTickCount64());
+        speaking_users_upsert(userID, name, SU_PASSIVE, monotonic_now_ms());
     }
     /* Also track which channel they're in */
     sync_user_channel(connection, userID);
+    overlay_window_request_redraw();
 }
 
 void mumble_onChannelEntered(mumble_connection_t connection,
@@ -384,6 +420,7 @@ void mumble_onChannelEntered(mumble_connection_t connection,
         g_local_channel_id = (int32_t)newChannelID;
         PLUGIN_LOGF("Local user moved to channel %d", (int)newChannelID);
     }
+    overlay_window_request_redraw();
 }
 
 void mumble_onChannelExited(mumble_connection_t connection,
@@ -396,6 +433,7 @@ void mumble_onChannelExited(mumble_connection_t connection,
     if (channelID < 0) {
         speaking_users_remove((uint32_t)userID);
         PLUGIN_LOGF("User %d left the server (removed from list)", (int)userID);
+        overlay_window_request_redraw();
     }
 }
 
@@ -406,6 +444,7 @@ void mumble_onUserRemoved(mumble_connection_t connection,
      * Delete them from our tracking list to prevent stale duplicates. */
     speaking_users_remove((uint32_t)userID);
     PLUGIN_LOGF("User %d removed from server model (removed from list)", (int)userID);
+    overlay_window_request_redraw();
 }
 
 /* ========================================================================

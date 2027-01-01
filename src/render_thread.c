@@ -18,13 +18,18 @@ typedef HANDLE thread_handle_t;
 
 /* ---- Atomic helpers ---- */
 /* Use Interlocked* on Windows */
-static LONG g_running   = 0;  /* 0=idle, 1=running, -1=stopping */
+enum {
+    RENDER_IDLE = 0,
+    RENDER_STARTING = 1,
+    RENDER_RUNNING = 2
+};
+static LONG g_state     = RENDER_IDLE;
 static LONG g_stop_flag = 0;
 #define ATOMIC_SET(dst, val)  InterlockedExchange(&(dst), (LONG)(val))
 #define ATOMIC_GET(src)       InterlockedCompareExchange(&(src), 0, 0)
 
 /* ---- Internal state ---- */
-static thread_handle_t g_render_thread;
+static thread_handle_t g_render_thread = NULL;
 
 /* ---- Context passed to render thread ---- */
 typedef struct {
@@ -41,11 +46,11 @@ static THREAD_RETURN render_thread_proc(void *arg) {
     int rc = overlay_window_init(data->use_saved_config ? NULL : &data->config);
     if (rc != OW_OK) {
         free(data);
-        ATOMIC_SET(g_running, 0);
+        ATOMIC_SET(g_state, RENDER_IDLE);
         THREAD_EXIT(1);
     }
 
-    ATOMIC_SET(g_running, 1);
+    ATOMIC_SET(g_state, RENDER_RUNNING);
 
     while (!ATOMIC_GET(g_stop_flag)) {
         bool keep_going = overlay_window_frame(data->poll_fn, data->userdata);
@@ -56,7 +61,7 @@ static THREAD_RETURN render_thread_proc(void *arg) {
 
     overlay_window_shutdown();
     free(data);
-    ATOMIC_SET(g_running, 0);
+    ATOMIC_SET(g_state, RENDER_IDLE);
     THREAD_EXIT(0);
 }
 
@@ -64,13 +69,27 @@ static THREAD_RETURN render_thread_proc(void *arg) {
 
 int render_thread_start(const overlay_config_t *cfg,
                         overlay_poll_speakers_fn poll, void *userdata) {
-    if (ATOMIC_GET(g_running)) {
-        return -1;  /* already running */
+    /* Claim the starting state synchronously so a second call during window
+     * initialisation cannot spawn another render thread. */
+    if (InterlockedCompareExchange(&g_state, RENDER_STARTING, RENDER_IDLE) != RENDER_IDLE) {
+        return -1;  /* already starting or running */
+    }
+
+    /* A previous initialisation may have failed, leaving a finished handle. */
+    if (g_render_thread != NULL) {
+        if (WaitForSingleObject(g_render_thread, 100) == WAIT_OBJECT_0) {
+            CloseHandle(g_render_thread);
+            g_render_thread = NULL;
+        } else {
+            ATOMIC_SET(g_state, RENDER_IDLE);
+            return -1;
+        }
     }
 
     render_thread_data_t *data =
         (render_thread_data_t *)malloc(sizeof(render_thread_data_t));
     if (data == NULL) {
+        ATOMIC_SET(g_state, RENDER_IDLE);
         return -2;
     }
     /* If cfg is NULL, tell overlay_window_init to use saved config from disk */
@@ -89,6 +108,7 @@ int render_thread_start(const overlay_config_t *cfg,
     g_render_thread = CreateThread(NULL, 0, render_thread_proc, data, 0, NULL);
     if (g_render_thread == NULL) {
         free(data);
+        ATOMIC_SET(g_state, RENDER_IDLE);
         return -3;
     }
 
@@ -96,20 +116,27 @@ int render_thread_start(const overlay_config_t *cfg,
 }
 
 void render_thread_stop(void) {
-    /* Atomically transition 1 -> -1 (stopping). Only ONE caller succeeds. */
-    LONG prev = InterlockedCompareExchange(&g_running, -1, 1);
-    if (prev != 1) {
-        return;  /* already idle or another thread is stopping */
+    if (g_render_thread == NULL) {
+        return;  /* never started, or already joined */
     }
 
+    /* Works in both STARTING and RUNNING states. If startup is still in
+     * progress, the worker observes the stop flag as soon as init returns. */
     ATOMIC_SET(g_stop_flag, true);
+    /* The event-driven loop may be suspended with no pending messages. */
+    overlay_window_request_redraw();
 
-    WaitForSingleObject(g_render_thread, 5000);
-    CloseHandle(g_render_thread);
-
-    ATOMIC_SET(g_running, 0);
+    if (WaitForSingleObject(g_render_thread, 5000) == WAIT_OBJECT_0) {
+        CloseHandle(g_render_thread);
+        g_render_thread = NULL;
+        ATOMIC_SET(g_state, RENDER_IDLE);
+    }
 }
 
 bool render_thread_is_running(void) {
-    return ATOMIC_GET(g_running) == 1;
+    return ATOMIC_GET(g_state) == RENDER_RUNNING;
+}
+
+bool render_thread_is_active(void) {
+    return ATOMIC_GET(g_state) != RENDER_IDLE;
 }
