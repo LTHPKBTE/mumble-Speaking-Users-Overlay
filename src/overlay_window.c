@@ -1700,7 +1700,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         display_count = mapped;
         if (pinned_display_count > display_count) pinned_display_count = display_count;
     }
-
+    OVERLAY_TRACE_ORDER(order_now_ms, server_connected, order_frozen, g_inspect_hold.leave_pending, g_config.fixed_speaker_order, pinned_display_count, g_display_order.pending_count, display_count, row_source, user_ids, states);
     /* ---- Auto-show logic ---- */
     if (g_window_hidden && !g_user_hid_window && user_count > 0) {
         if (!g_user_saw_speaking_after_hide) {
@@ -2823,3 +2823,34 @@ void overlay_window_request_reset_position(void) {
     g_request_reset_position = true;
     overlay_window_request_redraw();
 }
+
+#ifdef OVERLAY_STANDALONE_TEST
+void overlay_test_trace_order(uint64_t now_ms, int connected, int frozen, int hold_pending,
+                              int fixed, int pinned, int pending, int display_count,
+                              const int *row_source, const uint32_t *user_ids, const int *states) {
+    static int trace_enabled = -1;
+    static char trace_line[32768];
+    static char trace_last[32768];
+    if (trace_enabled < 0) {
+        char value[8];
+        trace_enabled = GetEnvironmentVariableA("OVERLAY_TEST_ORDER_TRACE", value, sizeof(value)) > 0 ? 1 : 0;
+    }
+    if (!trace_enabled) return;
+
+    int used = snprintf(trace_line, sizeof(trace_line),
+        "[order] t=%llu conn=%d frozen=%d hold_pending=%d fixed=%d pinned=%d pending=%d rows=",
+        (unsigned long long)now_ms, connected, frozen, hold_pending, fixed, pinned, pending);
+    for (int di = 0; di < display_count && used > 0 && used < (int)sizeof(trace_line) - 32; di++) {
+        int src = row_source[di];
+        used += snprintf(trace_line + used, sizeof(trace_line) - (size_t)used,
+                         "%s%u:%d", di == 0 ? "" : ",", (unsigned)user_ids[src], states[src]);
+    }
+    const char *state_key = strstr(trace_line, " conn=");
+    if (used > 0 && state_key != NULL && strcmp(state_key, trace_last) != 0) {
+        strncpy(trace_last, state_key, sizeof(trace_last) - 1);
+        trace_last[sizeof(trace_last) - 1] = '\0';
+        printf("%s\n", trace_line);
+        fflush(stdout);
+    }
+}
+#endif

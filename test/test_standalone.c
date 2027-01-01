@@ -48,10 +48,19 @@ static const fake_user_row g_fake_example_users[] = {
     { "\xe5\xb0\x8f\xe6\x98\x8e", 0 }, { "\xe5\xb0\x8f\xe7\xba\xa2", 0 }
 };
 
+/* Scripted roster for exercising sticky rows, debounce and inspection holds.
+ * Rows stay in this first-seen order; speech states follow real elapsed time. */
+static const char *g_fake_roster_names[] = {
+    "Alice", "Bob", "Carol", "Dave", "Eve", "Frank",
+    "Grace", "Henry", "Irene", "Jack", "Kate", "Leo"
+};
+#define FAKE_ROSTER_COUNT ((int)(sizeof(g_fake_roster_names) / sizeof(g_fake_roster_names[0])))
+
 enum fake_scenario {
     FAKE_SCENARIO_ROTATING = 0,
     FAKE_SCENARIO_MORE,
-    FAKE_SCENARIO_EXAMPLE
+    FAKE_SCENARIO_EXAMPLE,
+    FAKE_SCENARIO_ROSTER
 };
 static fake_scenario g_fake_scenario = FAKE_SCENARIO_ROTATING;
 
@@ -59,7 +68,7 @@ static fake_scenario g_fake_scenario = FAKE_SCENARIO_ROTATING;
  *   OVERLAY_TEST_RUN_MS      stop gracefully after this many milliseconds
  *   OVERLAY_TEST_WAKE_MS     simulate a Mumble callback wake-up at this interval
  *   OVERLAY_TEST_DEADLINE_MS arm one next-deadline wake after this delay
- *   OVERLAY_TEST_SCENARIO    rotating (default), more, or example
+ *   OVERLAY_TEST_SCENARIO    rotating (default), more, example, or roster
  *   OVERLAY_TEST_ALPHA       override window background opacity (0.0-1.0)
  *   OVERLAY_TEST_REBUILD_MS  rebuild fonts/style after this delay (harness hook)
  *   OVERLAY_TEST_SCALE       new user scale for the rebuild check
@@ -123,6 +132,49 @@ static int fake_poll_speakers(void *userdata,
     static int tick = 0;
     tick++;
 
+    if (g_fake_scenario == FAKE_SCENARIO_ROSTER) {
+        static uint64_t roster_start_ms = 0;
+        if (roster_start_ms == 0) roster_start_ms = now_ms;
+        uint64_t t = now_ms >= roster_start_ms ? now_ms - roster_start_ms : 0;
+
+        auto set_row = [&](int i, bool active_state, uint64_t activity) {
+            user_ids[i] = (uint32_t)(i + 1);
+            snprintf(names[i], 128, "%s", g_fake_roster_names[i]);
+            states[i] = active_state ? 1 : 0;
+            if (activity_ms != NULL) activity_ms[i] = activity;
+        };
+
+        /* Alice: visible start-order row; talks early, then again while frozen. */
+        if (t >= 9600 && t < 10500) set_row(0, true, 9600);
+        else if (t >= 10500) set_row(0, false, 10500);
+        else if (t >= 1000 && t < 2200) set_row(0, true, 1000);
+        else if (t >= 2200) set_row(0, false, 2200);
+        else set_row(0, false, 0);
+
+        /* Bob: idle through early replacements, then lights while frozen. */
+        if (t >= 9600 && t < 10800) set_row(1, true, 9600);
+        else if (t >= 10800) set_row(1, false, 10800);
+        else set_row(1, false, 0);
+
+        /* Carol: short early episode; Dave/Eve/Frank/Grace/Henry stay silent. */
+        if (t >= 1200 && t < 1900) set_row(2, true, 1200);
+        else if (t >= 1900) set_row(2, false, 1900);
+        else set_row(2, false, 0);
+        for (int i = 3; i <= 7; i++) set_row(i, false, 0);
+
+        /* Irene: brief burst below 200 ms, then a sustained episode. */
+        if (t >= 6500) set_row(8, true, 6500);
+        else if (t >= 3500 && t < 3660) set_row(8, true, 3500);
+        else if (t >= 3660) set_row(8, false, 3660);
+        else set_row(8, false, 0);
+
+        /* Jack, Kate, Leo: sustained outside speakers. */
+        if (t >= 4500) set_row(9, true, 4500); else set_row(9, false, 0);
+        if (t >= 9000) set_row(10, true, 9000); else set_row(10, false, 0);
+        if (t >= 15000) set_row(11, true, 15000); else set_row(11, false, 0);
+        return FAKE_ROSTER_COUNT < max_count ? FAKE_ROSTER_COUNT : max_count;
+    }
+
     if (g_fake_scenario != FAKE_SCENARIO_ROTATING) {
         const fake_user_row *rows = g_fake_scenario == FAKE_SCENARIO_MORE
                                   ? g_fake_more_users : g_fake_example_users;
@@ -179,6 +231,8 @@ int main(void) {
             g_fake_scenario = FAKE_SCENARIO_MORE;
         } else if (_stricmp(scenario, "example") == 0) {
             g_fake_scenario = FAKE_SCENARIO_EXAMPLE;
+        } else if (_stricmp(scenario, "roster") == 0) {
+            g_fake_scenario = FAKE_SCENARIO_ROSTER;
         } else if (_stricmp(scenario, "rotating") != 0) {
             printf("Unknown OVERLAY_TEST_SCENARIO '%s'; using rotating data.\n", scenario);
         }

@@ -82,6 +82,16 @@ typedef int (*overlay_poll_speakers_fn)(void *userdata,
                                         int max_count,
                                         /* out: */ uint64_t *next_deadline_ms);
 
+#ifdef OVERLAY_STANDALONE_TEST
+/* Harness-only snapshot trace, enabled with OVERLAY_TEST_ORDER_TRACE=1. */
+void overlay_test_trace_order(uint64_t now_ms, int connected, int frozen, int hold_pending,
+                              int fixed, int pinned, int pending, int display_count,
+                              const int *row_source, const uint32_t *user_ids, const int *states);
+#define OVERLAY_TRACE_ORDER(...) overlay_test_trace_order(__VA_ARGS__)
+#else
+#define OVERLAY_TRACE_ORDER(...) ((void)0)
+#endif
+
 /*
  * Log callback — called by the overlay window to report errors/warnings.
  * Set via overlay_window_set_log_callback(). If not set, errors only go to stderr.
