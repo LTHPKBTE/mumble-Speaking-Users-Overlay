@@ -34,13 +34,14 @@ jobs:
       - name: Build
         run: cmake --build build --config ${{ inputs.build_type || 'Release' }} --parallel
 
+      - name: Run unit tests
+        run: ctest --test-dir build -C ${{ inputs.build_type || 'Release' }} --output-on-failure
+
       - name: Upload plugin.dll
         uses: actions/upload-artifact@v4
         with:
           name: plugin-windows-x64-${{ inputs.build_type || 'Release' }}
-          path: |
-            build/${{ inputs.build_type || 'Release' }}/plugin.dll
-            build/${{ inputs.build_type || 'Release' }}/plugin.pdb
+          path: build/${{ inputs.build_type || 'Release' }}/plugin.dll
           if-no-files-found: error
 
       - name: Standalone test (skeleton)
@@ -71,8 +72,6 @@ jobs:
         with:
           name: Speaking Users Overlay ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
-          files: |
-            artifacts/plugin-windows-x64-${{ inputs.build_type || 'Release' }}/plugin.dll
-            artifacts/plugin-windows-x64-${{ inputs.build_type || 'Release' }}/plugin.pdb
+          files: artifacts/plugin-windows-x64-${{ inputs.build_type || 'Release' }}/plugin.dll
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
