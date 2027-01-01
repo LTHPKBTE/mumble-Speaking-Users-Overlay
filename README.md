@@ -1,15 +1,15 @@
 # Speaking Users Overlay
 
-A Mumble overlay plugin that shows who is currently talking, whispering, shouting, or locally muted on the server.
+A Mumble overlay plugin that displays active speakers in real time.
 
 [中文说明](./README_CN.md)
 
 ## Features
 
-- Live speaker list with separate indicators for talking, whispering, shouting, and locally muted speakers
-- Active and recent speakers sorted to the top, with optional idle fade-out and channel filtering
+- Indicators for talking, whispering, shouting, and locally muted speakers
+- Priority sorting with optional FIFO order, reorder cooldown, idle fade-out, and channel filtering
 - Adjustable opacity, UI scale, always-on-top, and mouse passthrough
-- Auto-detects system language (English / Chinese)
+- Automatic EN/CN localization
 
 ## Installation
 
@@ -19,11 +19,11 @@ Only Windows is tested. Download `plugin.dll` from [Releases](https://github.com
 2. Click `Install Plugin` and select `plugin.dll`.
 3. Enable `Speaking Users Overlay` in the list.
 
-For manual installation on Windows, copy `plugin.dll` to `%APPDATA%\Mumble\Mumble\Plugins\`.
+Manual install on Windows: copy `plugin.dll` to `%APPDATA%\Mumble\Mumble\Plugins\`.
 
 ## Usage
 
-The overlay opens once connected to a server. Drag the `"Speaking Users"` title to move it, click `Settings` to configure, or click `X` to hide the window.
+The overlay appears automatically when the plugin loads.
 
 ### Mouse Passthrough and Hotkeys
 
@@ -34,22 +34,26 @@ Global hotkeys (configured in `Settings`):
 - `Toggle Passthrough` (default `Ctrl+Shift+P`): turns mouse passthrough off.
 - `Show Window` (default `Ctrl+Shift+H`): restores a window hidden with `X`.
 
-Bindings require at least one modifier (`Ctrl`, `Alt`, or `Shift`), cannot share the same hotkey, and exclude `Win` and `F12`. To prevent locking yourself out of the overlay, `Mouse passthrough` or hiding via `X` is disabled whenever its corresponding hotkey fails to register.
+Bindings require at least one modifier (`Ctrl`, `Alt`, or `Shift`), cannot share the same hotkey, and exclude `Win` and `F12`. To prevent losing control of the overlay, `Mouse passthrough` or hiding via `X` is disabled whenever its hotkey fails to register.
 
-### Speaker List and Settings
+### Display and Settings
 
-Users are sorted into three groups: active speakers (newest first) -> recently stopped -> never spoken. Locally muted users still count as active while transmitting and are shown as `Muted`.
+Users sort into three groups: active speakers -> recently stopped -> never spoken. Locally muted users still count as active while transmitting and appear as `Muted`.
 
-A few settings with non-obvious behavior:
+Non-obvious display and sorting behavior:
 
-- `Show recently speaking users`, which fades stopped speakers to `Idle user opacity` and hides them after `Idle timeout (s)`.
+- `First in, first out (FIFO)`: keeps active speakers in the order they started talking instead of placing the newest speaker on top.
+- `Reorder cooldown (s)`: keeps existing rows in place during cooldown while appending newcomers at the bottom.
+- `Show recently speaking users`: fades stopped speakers to `Idle user opacity` and hides them after `Idle timeout (s)`.
 - `Allow risky opacity`: unlocks `Text opacity` and `Idle user opacity` below `0.2`.
+- `Scale`: scales the entire UI, and adapts automatically across monitors with different DPIs.
+- Fonts: uses Segoe UI with Microsoft YaHei (or another system CJK font). If unavailable, the embedded fallback font lacks CJK coverage.
 
 ### Framerate Control
 
-When `VSync` is enabled, FPS limits below are ignored. Otherwise, the cap switches by state in priority order: `Settings FPS` (panel open) > `Clickable FPS` > `Passthrough FPS`.
+While `Settings` is closed, the overlay only redraws on demand.
 
-Enabling `Auto-detect monitor refresh rate` syncs `Clickable FPS` and `Settings FPS` to the current monitor's refresh rate (`30`–`350` Hz). See [Technical Notes](docs/TECHNICAL.md#framerate-control) for timer and driver details.
+See [Technical Notes](docs/TECHNICAL.md#framerate-control) for implementation details.
 
 ## Troubleshooting and Config
 
@@ -64,7 +68,7 @@ If the overlay renders as a solid rectangle instead of transparent:
 
 ### Hidden or Off-Screen Window
 
-Use the `Show Window` hotkey (default `Ctrl+Shift+H`), or open `Settings` and click `Show Window` / `Reset Position`.
+Press your `Show Window` hotkey (default `Ctrl+Shift+H`), or open `Settings` and click `Show Window` / `Reset Position`.
 
 Config file path: `%APPDATA%\Mumble\SpeakingOverlay.cfg`.
 

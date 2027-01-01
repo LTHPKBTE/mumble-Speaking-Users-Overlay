@@ -15,41 +15,36 @@ Implementation details and design notes for the Speaking Users Overlay plugin. F
 
 ## Framerate Control
 
-### Priority System
+### Rendering Modes
 
-The target FPS is evaluated every frame from the current overlay state:
+| State | Rendering | Pacing / config |
+|---|---|---|
+| Settings panel open | Continuous frames | `fps_settings_open` (`15`–`400`), or VSync when `vsync_enabled` is true |
+| Settings panel closed | Event-driven | No fixed FPS loop; render thread sleeps until a message, callback, or deadline wakes it |
 
-| Priority | State | Config Key | Default |
-|---|---|---|---|
-| 1 (highest) | Settings panel is open | `fps_settings_open` | 60 |
-| 2 | Main window is clickable | `fps_clickable` | 60 |
-| 3 (lowest) | Mouse passthrough is active | `fps_passthrough` | 15 |
-
-When `vsync_enabled` is `true`, these profiles are ignored and `glfwSwapInterval(1)` is used instead.
+`fps_clickable` and `fps_passthrough` remain in the config file for backward compatibility and no longer schedule redraws.
 
 ### Legacy Config Upgrade (VSync)
 
-Older versions stored framerate options under `custom_fps_enabled`. When a config file containing `custom_fps_enabled` is loaded:
+When loading a legacy config containing `custom_fps_enabled`:
 
-- VSync is forced off regardless of the previous setting, to avoid the GPU driver busy-wait issue described below.
+- VSync is forced off to avoid the GPU driver busy-wait issue described below.
 - The settings panel opens on the first frame with an upgrade notice.
-- Re-enabling VSync afterwards works normally and persists across launches, because `custom_fps_enabled` is dropped once the config is saved in the new format.
+- `custom_fps_enabled` is dropped on save, so subsequent VSync changes persist normally.
 
 ### Auto-Detect Monitor Refresh Rate
 
-When `auto_detect_refresh` is enabled (default), the plugin determines the refresh rate of the monitor containing the window center:
+When `auto_detect_refresh` is enabled (default), the plugin reads the refresh rate of the monitor containing the window center:
 
 ```
 glfwGetWindowPos / Size -> window center -> glfwGetMonitors workarea intersection -> glfwGetVideoMode.refreshRate
 ```
 
-The result is rounded to the nearest integer, clamped to `30`–`350` Hz, and written to both `fps_clickable` and `fps_settings_open`.
+The value is rounded, clamped to `30`–`350` Hz, and written to `fps_settings_open`. Detection runs on init (after window creation), when toggling `auto_detect_refresh` on, on `Reset All Settings`, and on `WM_DISPLAYCHANGE`.
 
-Detection runs at plugin initialization (after creating the GLFW window), when toggling `auto_detect_refresh` on, on `Reset All Settings`, and on `WM_DISPLAYCHANGE` (resolution, refresh rate, or monitor hot-plug events). Using `WM_DISPLAYCHANGE` avoids polling and does not trigger on window drags or regular repaints.
+### Continuous Frame Limiter (Settings Open)
 
-### Framerate Limiter Implementation
-
-After `glfwSwapBuffers`, the limiter computes the remaining frame budget (`remaining = last_frame_time + (1.0 / target_fps) - now`) and sleeps using a waitable timer:
+With Settings open and VSync off, the limiter computes the remaining budget after `glfwSwapBuffers` (`remaining = last_frame_time + (1.0 / target_fps) - now`) and sleeps on a waitable timer:
 
 ```c
 if (remaining > 0.0 && g_frame_timer != NULL) {
@@ -60,11 +55,27 @@ if (remaining > 0.0 && g_frame_timer != NULL) {
 }
 ```
 
-After waiting, `g_last_frame_time` is reset to the current wall-clock time so late wakeups (from OS scheduling or preemption) do not accumulate drift into subsequent frames. Sub-millisecond wakeup jitter from a high-resolution waitable timer is small enough for an overlay that no busy-spin loop is needed.
+`g_last_frame_time` is then reset to the current wall-clock time so late OS wake-ups do not accumulate drift.
 
-### Hidden Window Low-Power Mode
+### Event-Driven Redraw (Settings Closed)
 
-When the overlay is hidden via `X`, the render loop calls `glfwWaitEventsTimeout(0.05)` instead of rendering frames, sleeping up to 50 ms while still processing OS messages and kernel-delivered `WM_HOTKEY` events.
+With Settings closed, `overlay_window_frame` waits at the end of each frame via:
+
+```c
+MsgWaitForMultipleObjects(1, &g_redraw_event, FALSE, timeout_ms, QS_ALLINPUT);
+```
+
+`g_redraw_event` is an auto-reset Win32 event created during initialization. Wake conditions:
+
+- Window, input, hotkey, or display messages: queued messages (`WM_HOTKEY`, `WM_DPICHANGED`, `WM_DISPLAYCHANGE`, input) wake `QS_ALLINPUT`.
+- Mumble callbacks: speech, user, channel, and connection events call `overlay_window_request_redraw()`, which signals `g_redraw_event` via `SetEvent` (coalescing bursts; requests before event creation are latched).
+- Recent-speaker expiry: in recent mode, `overlay_poll_speakers` queries `speaking_users_next_recent_expiry()` on channel-filtered rows (stopped speakers only) and schedules a wait for the earliest deadline.
+- Pending display reorder: when visible rows differ from the desired order, `display_order_next_deadline()` schedules a wake at `anchor_ms + swap_cooldown_ms`.
+- Diagnostics: `debug_show_fps` schedules wake-ups for the 10-second FPS log.
+
+The renderer picks the earliest finite deadline (or `INFINITE` if none; `1` ms if a deadline was already reached during rendering). Timestamps and deadlines share `monotonic_now_ms()` in `src/monotonic_clock.c` (`QueryPerformanceCounter` in ms, avoiding `GetTickCount64`'s ~15.6 ms granularity).
+
+When hidden via `X`, the frame ends and the thread waits with `INFINITE` instead of polling; hotkeys, messages, callbacks, and `render_thread_stop()` still wake it. If event creation fails, the renderer logs the error and falls back to a `16` ms message wait without an event handle.
 
 ---
 
@@ -181,7 +192,7 @@ When `debug_show_fps` is enabled, skip/pass statistics are logged every 10 secon
 
 The Mumble main thread handles plugin callbacks (`onUserAdded`, `onUserTalkingStateChanged`, `onChannelEntered`, `onUserRemoved`, etc.) and updates `speaking_users` under an SRW lock. Each user record tracks join sequence, current channel, active state, whether the user has ever spoken, the monotonic millisecond start time of the current speech episode, and the end time of the last episode.
 
-The render thread owns the GLFW window and ImGui context. Because Mumble API calls are restricted to the main thread, the renderer reads a snapshot via `speaking_users_get_visible` under the same lock without freeing records or maintaining separate timestamp arrays.
+The render thread owns the GLFW window and ImGui context. Because Mumble API calls are restricted to the main thread, the renderer reads a snapshot via `speaking_users_get_visible(..., fifo_active)` under the same lock without freeing records or maintaining separate timestamp arrays, then passes its user IDs through `display_order_update`.
 
 Visibility mode is decoupled from record retention:
 - `SU_MODE_ALL` returns all named users.
@@ -190,20 +201,62 @@ Visibility mode is decoupled from record retention:
 
 Timeouts hide users from view without deleting their records; records are only freed by `speaking_users_remove`, `speaking_users_clear` (disconnect), or `speaking_users_destroy`. `TALKING_MUTED` counts as active for sorting and timeout checks and is rendered with a distinct muted style.
 
-Ordering places active speakers first (most recent speech-episode start on top), followed by stopped speakers (most recent stop first), then users who have never spoken (by join order) with deterministic tie-breaking. Both the poll buffer and renderer snapshots use `OVERLAY_MAX_POLL_USERS` (`1024`), independent of `max_visible_speakers` (`1`–`64`).
+Desired ordering places active speakers first, followed by stopped speakers (most recent stop first), then never-spoken users (by join order), with user ID as tie-breaker. Active speakers sort by latest speech start by default, or earliest start when `fifo_speaking_order` is enabled. Poll buffers and snapshots use `OVERLAY_MAX_POLL_USERS` (`1024`), independent of `max_visible_speakers` (`1`–`64`).
 
-Settings are persisted to `%APPDATA%\Mumble\SpeakingOverlay.cfg` on every UI change and at shutdown, with migration handling for legacy config keys.
+### Stable Display Order
+
+`src/display_order.c` is a clockless, renderer-owned state machine controlling when already-visible rows may swap. Each poll supplies the desired user IDs, a monotonic ms timestamp, and `swap_cooldown_ms`:
+
+- `swap_cooldown_ms == 0`: adopts the desired order immediately.
+- `swap_cooldown_ms > 0`: removed rows vanish immediately and new rows append at the bottom in desired relative order. Existing rows keep their relative order until cooldown elapses since the last accepted reorder, at which point the full desired order is adopted and a new window starts.
+- Filling an empty list or replacing every row starts a cooldown window; partial additions or removals do not extend an active window.
+- If the desired order reverts before acceptance, the pending reorder is dropped without moving the anchor.
+- `display_order_next_deadline()` exposes the wake deadline while a reorder is pending.
+- Toggling FIFO, calling `Reset All Settings`, or disconnecting resets the stabiliser.
+- Config keys: `swap_cooldown_ms` (`0`–`10000`, default `2000`; UI `0.0`–`10.0` s in `0.1` steps) and `fifo_speaking_order` (`0`/`1`, default `0`).
+
+### FreeType Fonts, Hinting, and Text Contrast
+
+`3rdparty/freetype` (`VER-2-14-3`) builds as a static `freetype` library without optional codecs or shaping dependencies. `cimgui` compiles `misc/freetype/imgui_freetype.cpp` with `IMGUI_ENABLE_FREETYPE` (alongside `IMGUI_ENABLE_STB_TRUETYPE` for cimgui symbol compatibility) and selects `ImGuiFreeType::GetFontLoader()` at runtime.
+
+The OpenGL3 backend uses the dynamic `RendererHasTextures` atlas with `ImGuiFreeTypeLoaderFlags_LightHinting` (grayscale `FT_RENDER_MODE_NORMAL`, no LCD subpixel modes). Primary face is `%WINDIR%\Fonts\segoeui.ttf` (Latin, punctuation, symbols), merged with `msyh.ttc` (fallbacks: `msyhbd.ttc`, `simhei.ttf`, `simsun.ttc`) for CJK ranges. If Segoe UI is unavailable, a system CJK font serves as primary; if none load, the embedded ImGui vector font is used without CJK coverage.
+
+Because the main overlay may have no opaque backing, its text renders with a 1 px down-right dark shadow at 80% text alpha. The Settings panel uses standard widget rendering.
+
+### DPI Scaling and Runtime Font Rebuild
+
+On creation, the overlay reads `GetDpiForWindow(hwnd)` and computes `ui_scale = (dpi / 96.0) * window_scale` (DPI factor clamped `0.75`–`4.0`, user `Scale` `1.0`–`4.0`, product capped at `8.0`). Fonts bake at `16.0 * ui_scale` px; a fresh `ImGuiStyle` is scaled via `ScaleAllSizes(ui_scale)` with `FontSizeBase` set to the baked size and `FontScaleMain` / `FontScaleDpi` kept at `1.0` (`io.FontGlobalScale` is unused).
+
+`WM_DPICHANGED` flags a rebuild before forwarding to GLFW. On the next frame (after `glfwPollEvents()`, before `NewFrame`), the overlay re-reads `GetDpiForWindow`, clears the atlas, reloads fonts, and resets style from defaults to prevent compounding rounding drift. Changing `Scale` or calling `Reset All Settings` triggers the same rebuild.
+
+### Monotonic Time Base
+
+`src/monotonic_clock.c` exposes `monotonic_now_ms()`, converting `QueryPerformanceCounter` to ms across Mumble speech timestamps, idle expiry, reorder cooldown, and event-wait deadlines. Unit tests inject explicit ms timestamps directly.
+
+Settings persist to `%APPDATA%\Mumble\SpeakingOverlay.cfg` on UI changes and shutdown, migrating legacy keys.
+
+### Window Lifetime and Connection State
+
+`mumble_init` starts the render thread regardless of connection state (populating existing users if already synchronized). `mumble_onServerConnected` and `mumble_onServerDisconnected` call `overlay_window_set_connected(false)`, clearing the registry without stopping the render thread. `mumble_onServerSynchronized` populates users then sets the flag to `true`. Only `mumble_shutdown` stops and joins the render thread.
+
+While disconnected, the main panel shows `暂未连接任何服务器` / `Not connected to any server.` regardless of stale poll data. A window hidden with `X` stays hidden across connection transitions until `Show Window` is triggered.
+
+An atomic starting state prevents duplicate render threads if synchronization fires mid-init and lets shutdown join a still-starting thread. The standalone harness reads `OVERLAY_TEST_RUN_MS`, `OVERLAY_TEST_WAKE_MS`, `OVERLAY_TEST_DEADLINE_MS`, `OVERLAY_TEST_REBUILD_MS`, `OVERLAY_TEST_SCALE`, and `OVERLAY_TEST_TRACE` for deterministic runtime checks.
 
 ### Source Files
 
 | File | Purpose |
 |---|---|
 | `src/plugin.c` | Mumble plugin entry point, callbacks, main/render thread lifecycle |
-| `src/overlay_window.c` | GLFW window, ImGui UI, settings panel, frame limiter, `RegisterHotKey` integration |
+| `src/overlay_window.c` | GLFW window, ImGui UI/settings, FreeType fonts and DPI rebuild, event wait/wake-up, continuous settings pacing, `RegisterHotKey` integration |
 | `src/overlay_window.h` | Config struct and public window API |
-| `src/speaking_users.c` | Thread-safe speaking user store |
+| `src/speaking_users.c` | Thread-safe speaking user store, desired ordering, and next-expiry query |
 | `src/speaking_users.h` | Speaking user API |
-| `src/render_thread.c` | Render thread loop |
+| `src/display_order.c` | Renderer-side cooldown, stable row order, and pending deadline |
+| `src/display_order.h` | Display order stabiliser API |
+| `src/monotonic_clock.c` | Shared QueryPerformanceCounter millisecond clock |
+| `src/monotonic_clock.h` | Monotonic clock API |
+| `src/render_thread.c` | Render thread loop and starting/running lifecycle |
 | `src/render_thread.h` | Render thread API |
 | `src/glfw_attrib_wrapper.h` | `glfwSetWindowAttrib` dedup macro |
 | `src/glfw_attrib_wrapper.cpp` | Attribute cache implementation |
