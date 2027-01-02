@@ -25,7 +25,7 @@ Manual install on Windows: copy `plugin.dll` to `%APPDATA%\Mumble\Mumble\Plugins
 
 The overlay appears automatically when the plugin loads.
 
-![Default overlay](docs/screenshots/main.png) ![Overflow and transparent mode](docs/screenshots/more-transparent.png) ![Custom title and colour](docs/screenshots/example-custom-color.png)
+![Default overlay](docs/screenshots/main-en.png) ![Overflow and transparent mode](docs/screenshots/more-transparent-en.png) ![Custom title and colour](docs/screenshots/example-custom-color-en.png)
 
 ### Mouse Passthrough and Hotkeys
 
@@ -46,7 +46,7 @@ Users already in `Visible speakers` keep their slots while outside speakers repl
 
 Unchecking `Always show all users` reveals recent-speaker fade-out and idle timeout options.
 
-![Settings panel](docs/screenshots/settings.png)
+![Settings panel](docs/screenshots/settings-en.png)
 
 ## Troubleshooting and Config
 
