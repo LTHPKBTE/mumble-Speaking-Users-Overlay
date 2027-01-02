@@ -155,6 +155,8 @@ static const fake_lifecycle_user g_fake_lifecycle_users[] = {
  *   OVERLAY_TEST_SCALE       new user scale for the rebuild check
  *   OVERLAY_TEST_TRACE       print poll/wake timestamps
  *   OVERLAY_TEST_ORDER_TRACE include rendered row states in the trace
+ *   OVERLAY_TEST_UI_TRACE    print Settings control rectangles for UI scripts
+ *   OVERLAY_TEST_USE_SAVED_CONFIG  ignore cfg overrides and load the saved profile
  * Rotating and lifecycle schedule callback wake-ups only at state transitions.
  * The harness prints how many polls and callback wake-ups occurred on exit. */
 static volatile LONG g_fake_poll_count = 0;
@@ -498,7 +500,9 @@ int main(int argc, char **argv) {
     /* The standalone harness supplies fake server data, so mark it connected
      * to exercise the speaker list rather than the not-connected placeholder. */
     overlay_window_set_connected(true);
-    int rc = render_thread_start(&cfg, fake_poll_speakers, NULL);
+    char saved_value[8];
+    bool use_saved_config = GetEnvironmentVariableA("OVERLAY_TEST_USE_SAVED_CONFIG", saved_value, sizeof(saved_value)) > 0;
+    int rc = render_thread_start(use_saved_config ? NULL : &cfg, fake_poll_speakers, NULL);
     if (rc != 0) {
         fprintf(stderr, "Failed to start render thread (code %d)\n", rc);
         return 1;

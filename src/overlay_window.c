@@ -62,10 +62,19 @@ void overlay_window_set_log_callback(overlay_log_fn fn) {
  * Localisation: detect system language
  * ======================================================================== */
 static int g_lang_is_chinese = 0;
+static overlay_config_t g_config;
 
-static void detect_system_language(void) {
+static void detect_system_language(int language_mode) {
+    if (language_mode == OVERLAY_LANGUAGE_ZH) {
+        g_lang_is_chinese = 1;
+        return;
+    }
+    if (language_mode == OVERLAY_LANGUAGE_EN) {
+        g_lang_is_chinese = 0;
+        return;
+    }
 #ifdef OVERLAY_STANDALONE_TEST
-    /* Test harness only: exercise both localization layouts on one desktop. */
+    /* Test harness only: choose the automatic-detection result on one desktop. */
     char test_lang[16];
     DWORD test_lang_len = GetEnvironmentVariableA("OVERLAY_TEST_LANGUAGE", test_lang, sizeof(test_lang));
     if (test_lang_len > 0 && test_lang_len < sizeof(test_lang)) {
@@ -91,6 +100,9 @@ static void detect_system_language(void) {
 /* Shared UI strings. Keeping one definition per label means wording changes
  * happen in one place and the renderer/layout code reuse the same string. */
 static const char *ui_text_title(void) {
+    const char *custom = g_config.custom_title;
+    while (*custom == ' ' || *custom == '\t') custom++;
+    if (*custom != '\0') return custom;
     return LOC("说话列表", "Speaking Users");
 }
 
@@ -107,7 +119,7 @@ static const char *ui_text_status(int state) {
         case 1: return LOC("说话", "Talking");
         case 2: return LOC("密语", "Whisper");
         case 3: return LOC("喊话", "Shout");
-        case 4: return LOC("静音说话", "Muted");
+        case 4: return LOC("静音", "Muted");
         default: return LOC("空闲", "Idle");
     }
 }
@@ -124,7 +136,6 @@ static const char *ui_text_not_connected(void) {
  * Internal state
  * ======================================================================== */
 static GLFWwindow      *g_window         = NULL;
-static overlay_config_t g_config;
 static bool             g_settings_open  = false;
 static bool             g_first_frame    = true;
 static bool             g_window_hidden  = false;   /* user clicked close */
@@ -665,6 +676,29 @@ static bool replace_registered_hotkey(int slot, int vk, int mods) {
 /* ========================================================================
  * Configuration defaults
  * ======================================================================== */
+static const float k_overlay_default_state_colors[OVERLAY_STATE_COLOR_COUNT][3] = {
+    { 0.70f, 0.70f, 0.70f }, /* Idle */
+    { 0.20f, 1.00f, 0.30f }, /* Talking */
+    { 1.00f, 0.90f, 0.20f }, /* Whisper */
+    { 1.00f, 0.25f, 0.25f }, /* Shout */
+    { 0.45f, 0.72f, 1.00f }  /* Muted while transmitting */
+};
+
+/* One persisted RGB triple per Mumble talking state, in state order. */
+static const char *const k_overlay_color_keys[OVERLAY_STATE_COLOR_COUNT] = {
+    "idle", "talking", "whisper", "shout", "muted"
+};
+
+static void overlay_trim_title(char *title) {
+    char *start = title;
+    while (*start == ' ' || *start == '\t') start++;
+    if (start != title) memmove(title, start, strlen(start) + 1);
+    size_t len = strlen(title);
+    while (len > 0 && (title[len - 1] == ' ' || title[len - 1] == '\t')) {
+        title[--len] = '\0';
+    }
+}
+
 overlay_config_t overlay_config_default(void) {
     overlay_config_t cfg;
     cfg.window_x          = 100;
@@ -685,6 +719,9 @@ overlay_config_t overlay_config_default(void) {
     cfg.idle_timeout_seconds = 5;
     cfg.show_current_channel_only = false;
     cfg.mumble_logging_enabled = true;
+    cfg.language = OVERLAY_LANGUAGE_AUTO;
+    cfg.custom_title[0] = '\0';
+    memcpy(cfg.state_colors, k_overlay_default_state_colors, sizeof(cfg.state_colors));
     cfg.hotkey_toggle_vk   = 'P';
     cfg.hotkey_toggle_mods = MOD_CONTROL | MOD_SHIFT;
     cfg.hotkey_show_vk     = 'H';
@@ -748,6 +785,20 @@ static void overlay_config_save(void) {
     fprintf(f, "idle_timeout_seconds=%d\n", g_config.idle_timeout_seconds);
     fprintf(f, "show_current_channel_only=%d\n", g_config.show_current_channel_only ? 1 : 0);
     fprintf(f, "mumble_logging_enabled=%d\n", g_config.mumble_logging_enabled ? 1 : 0);
+    fprintf(f, "language=%d\n", g_config.language);
+    {
+        char saved_title[OVERLAY_TITLE_MAX_BYTES];
+        memcpy(saved_title, g_config.custom_title, sizeof(saved_title));
+        saved_title[sizeof(saved_title) - 1] = '\0';
+        overlay_trim_title(saved_title);
+        fprintf(f, "title=%s\n", saved_title);
+    }
+    for (int state = 0; state < OVERLAY_STATE_COLOR_COUNT; state++) {
+        fprintf(f, "state_color_%s=%.6f,%.6f,%.6f\n", k_overlay_color_keys[state],
+                (double)g_config.state_colors[state][0],
+                (double)g_config.state_colors[state][1],
+                (double)g_config.state_colors[state][2]);
+    }
     fprintf(f, "hotkey_toggle_vk=%d\n",   g_config.hotkey_toggle_vk);
     fprintf(f, "hotkey_toggle_mods=%d\n",  g_config.hotkey_toggle_mods);
     fprintf(f, "hotkey_show_vk=%d\n",     g_config.hotkey_show_vk);
@@ -806,6 +857,32 @@ static void overlay_config_load(overlay_config_t *cfg) {
         else if (sscanf(line, "show_current_channel_only=%d", &ival) == 1) cfg->show_current_channel_only = (ival != 0);
         else if (sscanf(line, "dangerous_alpha_allowed=%d", &ival) == 1) cfg->dangerous_alpha_allowed = (ival != 0);
         else if (sscanf(line, "mumble_logging_enabled=%d", &ival) == 1) cfg->mumble_logging_enabled = (ival != 0);
+        else if (sscanf(line, "language=%d", &ival) == 1) {
+            if (ival == OVERLAY_LANGUAGE_AUTO || ival == OVERLAY_LANGUAGE_ZH || ival == OVERLAY_LANGUAGE_EN)
+                cfg->language = ival;
+        }
+        else if (strncmp(line, "title=", 6) == 0) {
+            snprintf(cfg->custom_title, sizeof(cfg->custom_title), "%s", line + 6);
+            overlay_trim_title(cfg->custom_title);
+        }
+        else if (strncmp(line, "state_color_", 12) == 0) {
+            for (int state = 0; state < OVERLAY_STATE_COLOR_COUNT; state++) {
+                char prefix[48];
+                snprintf(prefix, sizeof(prefix), "state_color_%s=", k_overlay_color_keys[state]);
+                size_t prefix_len = strlen(prefix);
+                if (strncmp(line, prefix, prefix_len) != 0) continue;
+                float r, g, b;
+                if (sscanf(line + prefix_len, "%f,%f,%f", &r, &g, &b) == 3
+                    && isfinite(r) && isfinite(g) && isfinite(b)
+                    && r >= 0.0f && r <= 1.0f && g >= 0.0f && g <= 1.0f
+                    && b >= 0.0f && b <= 1.0f) {
+                    cfg->state_colors[state][0] = r;
+                    cfg->state_colors[state][1] = g;
+                    cfg->state_colors[state][2] = b;
+                }
+                break;
+            }
+        }
         else if (sscanf(line, "hotkey_toggle_vk=%d", &ival) == 1)   cfg->hotkey_toggle_vk = ival;
         else if (sscanf(line, "hotkey_toggle_mods=%d", &ival) == 1)  cfg->hotkey_toggle_mods = ival;
         else if (sscanf(line, "hotkey_show_vk=%d", &ival) == 1)     cfg->hotkey_show_vk = ival;
@@ -814,6 +891,8 @@ static void overlay_config_load(overlay_config_t *cfg) {
          * supported — silently ignore if present in old configs */
     }
     fclose(f);
+    cfg->custom_title[sizeof(cfg->custom_title) - 1] = '\0';
+    overlay_trim_title(cfg->custom_title);
 }
 
 /* ========================================================================
@@ -855,6 +934,14 @@ int overlay_window_init(const overlay_config_t *cfg) {
         g_config.dangerous_alpha_allowed = cfg->dangerous_alpha_allowed;
         g_config.idle_timeout_seconds = cfg->idle_timeout_seconds;
         g_config.mumble_logging_enabled = cfg->mumble_logging_enabled;
+        if (cfg->language == OVERLAY_LANGUAGE_AUTO || cfg->language == OVERLAY_LANGUAGE_ZH
+            || cfg->language == OVERLAY_LANGUAGE_EN) {
+            g_config.language = cfg->language;
+        }
+        memcpy(g_config.custom_title, cfg->custom_title, sizeof(g_config.custom_title));
+        g_config.custom_title[sizeof(g_config.custom_title) - 1] = '\0';
+        overlay_trim_title(g_config.custom_title);
+        memcpy(g_config.state_colors, cfg->state_colors, sizeof(g_config.state_colors));
 
         if (cfg->hotkey_toggle_vk != 0 || cfg->hotkey_toggle_mods != 0) {
             g_config.hotkey_toggle_vk   = cfg->hotkey_toggle_vk;
@@ -865,7 +952,7 @@ int overlay_window_init(const overlay_config_t *cfg) {
             g_config.hotkey_show_mods   = cfg->hotkey_show_mods;
         }
     }
-    detect_system_language();
+    detect_system_language(g_config.language);
 
     /* Auto-reset wake-up event used by the event-driven render loop. */
     if (g_redraw_event == NULL) {
@@ -1027,6 +1114,25 @@ static ImVec4 with_text_alpha(ImVec4 color) {
     color.w *= clamp01f(g_config.text_alpha);
     return color;
 }
+
+#ifdef OVERLAY_STANDALONE_TEST
+/* Expose real item rectangles to desktop UI scripts when explicitly enabled. */
+static void overlay_test_trace_ui_item(const char *name, bool active) {
+    static int trace_enabled = -1;
+    if (trace_enabled < 0) {
+        char value[8];
+        trace_enabled = GetEnvironmentVariableA("OVERLAY_TEST_UI_TRACE", value, sizeof(value)) > 0 ? 1 : 0;
+    }
+    if (!trace_enabled) return;
+    ImVec2 mn = ImGui::GetItemRectMin();
+    ImVec2 mx = ImGui::GetItemRectMax();
+    printf("[ui] name=%s min=%.1f,%.1f max=%.1f,%.1f active=%d\n", name, mn.x, mn.y, mx.x, mx.y, active ? 1 : 0);
+    fflush(stdout);
+}
+#define OVERLAY_TRACE_UI_ITEM(name, active) overlay_test_trace_ui_item((name), (active))
+#else
+#define OVERLAY_TRACE_UI_ITEM(name, active) ((void)0)
+#endif
 
 /* The main overlay can have no visible backing panel. Draw a 1 px down-right
  * dark shadow behind its text instead of relying on an opaque background or
@@ -1574,8 +1680,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                                     | ImGuiWindowFlags_NoBringToFrontOnFocus
                                     | ImGuiWindowFlags_NoSavedSettings
                                     | ImGuiWindowFlags_NoScrollbar
-                                    | ImGuiWindowFlags_NoScrollWithMouse
-                                    | ImGuiWindowFlags_AlwaysAutoResize;
+                                    | ImGuiWindowFlags_NoScrollWithMouse;
 
         if (g_config.mouse_passthrough) {
             main_flags |= ImGuiWindowFlags_NoInputs;
@@ -1585,10 +1690,31 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         ImGui::SetNextWindowPos(main_viewport->Pos);
         ImGui::SetNextWindowViewport(main_viewport->ID);
 
+        /* Size the ImGui card explicitly to the same outer rectangle as the
+         * native window. Relying on auto-fit here left a transparent strip on
+         * the right and bottom that screenshots captured as extra background. */
+        static float main_outer_w = 0.0f;
+        static float main_outer_h = 0.0f;
+        if (g_first_frame || main_outer_w < 1.0f || main_outer_h < 1.0f) {
+            main_outer_w = g_config.window_width > 0 ? (float)g_config.window_width : 320.0f;
+            main_outer_h = g_config.window_height > 0 ? (float)g_config.window_height : 400.0f;
+        }
+        ImGui::SetNextWindowSize(ImVec2(main_outer_w, main_outer_h), ImGuiCond_Always);
+
+        ImGuiStyle& style = ImGui::GetStyle();
+        /* Font size tracks DPI and the committed user scale. Layout constants
+         * below are in base pixels and multiplied by this factor. */
+        const float ui_scale = ImGui::GetFontSize() / OVERLAY_FONT_BASE_SIZE;
+        const float main_pad_x = 13.0f * ui_scale;
+        const float main_pad_y = style.WindowPadding.y;
+        const float scrollbar_w = 4.0f * ui_scale;
+        const float status_gap_min = 26.0f * ui_scale;
+        const float status_scroll_gap = 6.0f * ui_scale;
+
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(main_pad_x, main_pad_y));
 
         float win_alpha = clamp01f(g_config.alpha);
-        ImGuiStyle& style = ImGui::GetStyle();
 
         /*
          * Push style colors with applied alpha every frame unconditionally.
@@ -1602,16 +1728,16 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(style.Colors[ImGuiCol_ButtonHovered].x, style.Colors[ImGuiCol_ButtonHovered].y, style.Colors[ImGuiCol_ButtonHovered].z, style.Colors[ImGuiCol_ButtonHovered].w * win_alpha));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(style.Colors[ImGuiCol_ButtonActive].x, style.Colors[ImGuiCol_ButtonActive].y, style.Colors[ImGuiCol_ButtonActive].z, style.Colors[ImGuiCol_ButtonActive].w * win_alpha));
         ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(style.Colors[ImGuiCol_Separator].x, style.Colors[ImGuiCol_Separator].y, style.Colors[ImGuiCol_Separator].z, style.Colors[ImGuiCol_Separator].w * win_alpha));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(style.Colors[ImGuiCol_ScrollbarBg].x, style.Colors[ImGuiCol_ScrollbarBg].y, style.Colors[ImGuiCol_ScrollbarBg].z, style.Colors[ImGuiCol_ScrollbarBg].w * win_alpha));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(style.Colors[ImGuiCol_ScrollbarGrab].x, style.Colors[ImGuiCol_ScrollbarGrab].y, style.Colors[ImGuiCol_ScrollbarGrab].z, style.Colors[ImGuiCol_ScrollbarGrab].w * win_alpha));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(style.Colors[ImGuiCol_ScrollbarGrabHovered].x, style.Colors[ImGuiCol_ScrollbarGrabHovered].y, style.Colors[ImGuiCol_ScrollbarGrabHovered].z, style.Colors[ImGuiCol_ScrollbarGrabHovered].w * win_alpha));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(style.Colors[ImGuiCol_ScrollbarGrabActive].x, style.Colors[ImGuiCol_ScrollbarGrabActive].y, style.Colors[ImGuiCol_ScrollbarGrabActive].z, style.Colors[ImGuiCol_ScrollbarGrabActive].w * win_alpha));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.78f, 0.84f, 0.94f, 0.38f * win_alpha));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(0.86f, 0.90f, 0.98f, 0.62f * win_alpha));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(0.94f, 0.96f, 1.0f, 0.82f * win_alpha));
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(style.Colors[ImGuiCol_FrameBg].x, style.Colors[ImGuiCol_FrameBg].y, style.Colors[ImGuiCol_FrameBg].z, style.Colors[ImGuiCol_FrameBg].w * win_alpha));
 
         int pushed_colors = PUSHED_STYLE_COUNT;
 
         ImGui::Begin("SpeakingOverlayMain", NULL, main_flags);
-        ImGui::PopStyleVar();
+        ImGui::PopStyleVar(2);
 
         bool is_interactive_hovered = false;
 
@@ -1619,63 +1745,55 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         base_text_col.w = clamp01f(g_config.text_alpha);
         ImGui::PushStyleColor(ImGuiCol_Text, base_text_col); pushed_colors++;
 
-        /* Reserve the same status column width for every row regardless of
-         * its current state. Otherwise a longer label such as 静音说话 / Talking
-         * would widen the whole window only while that user is speaking. */
+        /* Reserve the same status column for every row regardless of its
+         * current state, and centre each label inside that column. State
+         * colours carry the distinction instead of wider copy. */
         float status_col_w = 0.0f;
-        for (int state = 0; state <= 4; state++) {
+        for (int state = 0; state < OVERLAY_STATE_COLOR_COUNT; state++) {
             float w = ImGui::CalcTextSize(ui_text_status(state)).x;
             if (w > status_col_w) status_col_w = w;
         }
 
-        float max_w = 0.0f;
+        float content_w = 0.0f;
         for (int i = 0; i < display_count; i++) {
             char text_buf[256];
             int src = row_source[i];
-            snprintf(text_buf, sizeof(text_buf), "  \xe2\x97\x8f  %s  ", names[src]);
-            float w = ImGui::CalcTextSize(text_buf).x;
-            float row_w = w + status_col_w + 30.0f;
-            if (row_w > max_w) max_w = row_w;
+            snprintf(text_buf, sizeof(text_buf), "\xe2\x97\x8f  %s", names[src]);
+            float name_w = ImGui::CalcTextSize(text_buf).x;
+            float row_w = name_w + status_gap_min + status_col_w;
+            if (row_w > content_w) content_w = row_w;
         }
 
-        float top_bar_w = 0.0f;
+        const float btn_w = ImGui::CalcTextSize(ui_text_settings()).x + 12.0f;
+        float close_w = ImGui::CalcTextSize("X").x + 12.0f;
+        const float btn_area = btn_w + 4.0f + close_w;
         if (!g_config.mouse_passthrough) {
-            top_bar_w = ImGui::CalcTextSize(ui_text_title()).x
-                      + ImGui::CalcTextSize(ui_text_settings()).x
-                      + ImGui::CalcTextSize("X").x + 40.0f;
+            /* Keep a clear gap between a custom title and the header buttons. */
+            float header_w = ImGui::CalcTextSize(ui_text_title()).x
+                           + 18.0f * ui_scale + btn_area;
+            if (header_w > content_w) content_w = header_w;
         }
-        if (max_w < top_bar_w) max_w = top_bar_w;
-        
+
         /* Under "More" only rows beneath a non-empty pinned roster are shown.
          * Pending outside speakers stay out of sight until admitted. */
         bool render_rows = server_connected && pinned_display_count > 0 && display_count > 0;
         bool has_overflow = render_rows && display_count > pinned_display_count;
-        if (has_overflow) {
-            max_w += ImGui::GetStyle().ScrollbarSize + 10.0f;
-        }
 
-        const float list_text_indent = ImGui::CalcTextSize("  ").x;
+        const char *empty_text = server_connected ? ui_text_nobody() : ui_text_not_connected();
         if (!render_rows) {
-            const char *empty_text = server_connected ? ui_text_nobody() : ui_text_not_connected();
-            float empty_w = ImGui::CalcTextSize(empty_text).x + list_text_indent + 20.0f;
-            if (max_w < empty_w) max_w = empty_w;
+            float empty_w = ImGui::CalcTextSize(empty_text).x;
+            if (content_w < empty_w) content_w = empty_w;
         }
+        if (content_w < 1.0f) content_w = 1.0f;
 
         if (!g_config.mouse_passthrough) {
-            float title_h = ImGui::GetFrameHeight() + 4.0f;
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
-
-            ImVec2 title_pos = ImGui::GetCursorScreenPos();
             overlay_text_with_shadow(with_text_alpha(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), ui_text_title());
-
-            float btn_w = ImGui::CalcTextSize(ui_text_settings()).x + 12.0f;
-            float close_w = ImGui::CalcTextSize("X").x + 12.0f;
-            float btn_area = btn_w + 4.0f + close_w;
 
             ImGui::SameLine(0.0f, -1.0f);
             float cx = ImGui::GetCursorPosX();
-            
-            float right_edge = ImGui::GetCursorStartPos().x + max_w;
+
+            float right_edge = ImGui::GetCursorStartPos().x + content_w;
             float btn_target_x = right_edge - btn_area;
             if (btn_target_x < cx) btn_target_x = cx;
             ImGui::SetCursorPosX(btn_target_x);
@@ -1683,6 +1801,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             if (ImGui::SmallButton(ui_text_settings())) {
                 g_settings_open = !g_settings_open;
             }
+            OVERLAY_TRACE_UI_ITEM("main_settings", g_settings_open);
             if (ImGui::IsItemHovered()) is_interactive_hovered = true;
 
             ImGui::SameLine(0.0f, 2.0f);
@@ -1700,6 +1819,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     OW_LOG("Show-window hotkey unavailable: hide request blocked");
                 }
             }
+            OVERLAY_TRACE_UI_ITEM("main_close", g_window_hidden);
             if (ImGui::IsItemHovered()) {
                 if (g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered) {
                     ImGui::SetTooltip("%s", LOC("隐藏窗口（插件继续运行）", "Hide window (plugin keeps running)"));
@@ -1732,8 +1852,9 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         }
 
         if (!render_rows) {
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + list_text_indent);
-            const char *empty_text = server_connected ? ui_text_nobody() : ui_text_not_connected();
+            float empty_w = ImGui::CalcTextSize(empty_text).x;
+            float centered_x = ImGui::GetCursorPosX() + (content_w - empty_w) * 0.5f;
+            if (centered_x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(centered_x);
             overlay_text_with_shadow(with_text_alpha(ImVec4(0.45f, 0.45f, 0.45f, 1.0f)), empty_text);
         } else {
             int pinned_count = pinned_display_count;
@@ -1750,7 +1871,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 child_flags |= ImGuiWindowFlags_NoScrollbar;
             }
 
-            ImGui::BeginChild("SpeakerList", ImVec2(max_w, child_h), ImGuiChildFlags_None, child_flags);
+            /* Thin rounded grab on a fully transparent track. The scrollbar
+             * stays inside the content's right gutter and does not widen or
+             * shift the rest of the card. */
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, scrollbar_w);
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, scrollbar_w * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarPadding, 0.0f);
+            ImGui::BeginChild("SpeakerList", ImVec2(content_w, child_h), ImGuiChildFlags_None, child_flags);
 
             if (should_snap_to_top) {
                 ImGui::SetScrollHereY(0.0f);
@@ -1765,62 +1892,65 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
             for (int di = 0; di < display_count; di++) {
                 int i = row_source[di];
-                bool is_idle = (states[i] == 0);
+                bool is_idle = (states[i] == OVERLAY_STATE_IDLE);
 
                 /* Filter: skip idle users unless show_all_users or show_recent_speakers */
                 if (is_idle && !g_config.show_all_users && !g_config.show_recent_speakers) continue;
 
-                ImVec4 col;
-                switch (states[i]) {
-                    case 1: col = ImVec4(0.2f, 1.0f, 0.3f, 1.0f); break;
-                    case 2: col = ImVec4(1.0f, 0.9f, 0.2f, 1.0f); break;
-                    case 3: col = ImVec4(1.0f, 0.25f, 0.25f, 1.0f); break;
-                    case 4: col = ImVec4(0.65f, 0.7f, 0.8f, 1.0f); break;
-                    default: col = ImVec4(0.7f, 0.7f, 0.7f, 1.0f); break;
-                }
-                const char *status_text = ui_text_status(states[i]);
-
                 if (di == pinned_count) {
                     ImGui::Separator();
+                    float more_w = ImGui::CalcTextSize(ui_text_more()).x;
+                    float more_x = ImGui::GetCursorPosX()
+                                 + (ImGui::GetContentRegionAvail().x - more_w) * 0.5f;
+                    if (more_x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(more_x);
                     overlay_text_with_shadow(with_text_alpha(ImVec4(0.4f, 0.4f, 0.4f, 1.0f)), ui_text_more());
                 }
 
+                int state = states[i];
+                if (state < 0 || state >= OVERLAY_STATE_COLOR_COUNT) state = OVERLAY_STATE_IDLE;
                 bool is_pinned = (di < pinned_count);
-                ImVec4 name_col = col;
-                if (!is_pinned) name_col.w *= 0.7f;
-                if (is_idle) name_col.w *= g_config.idle_user_alpha;
+                float row_alpha = is_pinned ? 1.0f : 0.7f;
+                if (is_idle) row_alpha *= clamp01f(g_config.idle_user_alpha);
+                /* One configurable colour identifies the state across the
+                 * bullet, name and status label; opacity still follows the
+                 * pinned/overflow and idle fade rules above. */
+                ImVec4 row_col(clamp01f(g_config.state_colors[state][0]),
+                               clamp01f(g_config.state_colors[state][1]),
+                               clamp01f(g_config.state_colors[state][2]),
+                               row_alpha);
+                const char *status_text = ui_text_status(state);
 
                 char row_text[256];
-                snprintf(row_text, sizeof(row_text), "  \xe2\x97\x8f  %s  ", names[i]);
-                overlay_text_with_shadow(with_text_alpha(name_col), row_text);
+                snprintf(row_text, sizeof(row_text), "\xe2\x97\x8f  %s", names[i]);
+                overlay_text_with_shadow(with_text_alpha(row_col), row_text);
 
                 ImGui::SameLine(0.0f, -1.0f);
                 float text_w = ImGui::CalcTextSize(status_text).x;
                 float avail_w = ImGui::GetContentRegionAvail().x;
                 float cur_x = ImGui::GetCursorPosX();
-                float target_x = cur_x + avail_w - text_w;
+                float scroll_gap = has_overflow ? status_scroll_gap : 0.0f;
+                float center_offset = (status_col_w - text_w) * 0.5f;
+                float target_x = cur_x + avail_w - scroll_gap - center_offset - text_w;
                 if (target_x > cur_x) {
                     ImGui::SetCursorPosX(target_x);
                 }
-                ImVec4 st_col = ImVec4(0.5f, 0.5f, 0.5f, is_pinned ? 1.0f : 0.5f);
-                if (is_idle) st_col.w *= g_config.idle_user_alpha;
-                overlay_text_with_shadow(with_text_alpha(st_col), status_text);
+                overlay_text_with_shadow(with_text_alpha(row_col), status_text);
             }
             ImGui::EndChild();
+            ImGui::PopStyleVar(3);
 
             // Exclude scrollbar area from drag detection to avoid conflict with scrolling
             if (has_overflow) {
                 ImVec2 child_min = ImGui::GetItemRectMin();
                 ImVec2 child_max = ImGui::GetItemRectMax();
-                float scrollbar_width = ImGui::GetStyle().ScrollbarSize;
-                ImVec2 scrollbar_min = ImVec2(child_max.x - scrollbar_width, child_min.y);
+                ImVec2 scrollbar_min = ImVec2(child_max.x - scrollbar_w, child_min.y);
                 if (ImGui::IsMouseHoveringRect(scrollbar_min, child_max, false)) {
                     is_interactive_hovered = true;
                 }
             }
         }
 
-        ImGui::Dummy(ImVec2(max_w, 0.0f));
+        ImGui::Dummy(ImVec2(content_w, 0.0f));
 
         // New drag logic: drag anywhere on the main window except over interactive elements
         if (!g_config.mouse_passthrough) {
@@ -1853,10 +1983,17 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
         /* --- Core fix: use GetCursorPosY() for accurate content height, add 2-px tolerance --- */
         if (!g_drag_active) {
-            float target_w_f = max_w + ImGui::GetStyle().WindowPadding.x * 2.0f;
+            float target_w_f = content_w + main_pad_x * 2.0f;
             // Use GetCursorPosY() instead of GetWindowSize() to get the true layout height
-            float target_h_f = ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y;
-            
+            float target_h_f = ImGui::GetCursorPosY() + main_pad_y;
+            if (target_w_f < 150.0f) target_w_f = 150.0f;
+            if (target_h_f < 40.0f)  target_h_f = 40.0f;
+            if (fabs(main_outer_w - target_w_f) > 0.01f || fabs(main_outer_h - target_h_f) > 0.01f) {
+                main_outer_w = target_w_f;
+                main_outer_h = target_h_f;
+                overlay_request_ui_frames(2);
+            }
+
             int target_w = (int)(target_w_f + 0.5f);
             int target_h = (int)(target_h_f + 0.5f);
             
@@ -1875,6 +2012,23 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 g_config.window_height = target_h;
             }
             g_first_frame = false;
+
+#ifdef OVERLAY_STANDALONE_TEST
+            {
+                static int layout_trace = -1;
+                if (layout_trace < 0) {
+                    char value[8];
+                    layout_trace = GetEnvironmentVariableA("OVERLAY_TEST_UI_TRACE", value, sizeof(value)) > 0 ? 1 : 0;
+                }
+                if (layout_trace) {
+                    ImVec2 imgui_size = ImGui::GetWindowSize();
+                    printf("[layout] scale=%.3f pad_x=%.2f content_w=%.2f native=%d,%d imgui=%.2f,%.2f\n",
+                           (double)ui_scale, (double)main_pad_x, (double)content_w,
+                           target_w, target_h, (double)imgui_size.x, (double)imgui_size.y);
+                    fflush(stdout);
+                }
+            }
+#endif
 
             /* Auto-popup settings on first launch if RegisterHotKey failed.
              * Only on the very first frame, never during gameplay. */
@@ -1895,6 +2049,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         ImGui::Begin(ui_text_settings(), &g_settings_open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
             // Track whether any relevant setting has changed
             bool settings_changed = false;
+            const float settings_scale = ImGui::GetFontSize() / OVERLAY_FONT_BASE_SIZE;
             const ImVec4 hint_col(0.62f, 0.62f, 0.62f, 1.0f);
             const ImVec4 section_col(0.66f, 0.76f, 0.90f, 1.0f);
 
@@ -1914,6 +2069,49 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             /* ---- Appearance and window ---- */
             section_header("外观与窗口", "Appearance & window");
 
+            /* Language: automatic detection or an explicit, persisted choice. */
+            {
+                int selected_language = g_config.language;
+                bool language_changed = false;
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(LOC("语言", "Language"));
+                ImGui::SameLine();
+                if (ImGui::RadioButton(LOC("自动", "Auto"), selected_language == OVERLAY_LANGUAGE_AUTO)) {
+                    selected_language = OVERLAY_LANGUAGE_AUTO;
+                    language_changed = true;
+                }
+                OVERLAY_TRACE_UI_ITEM("language_auto", selected_language == OVERLAY_LANGUAGE_AUTO);
+                ImGui::SameLine();
+                if (ImGui::RadioButton("简体中文", selected_language == OVERLAY_LANGUAGE_ZH)) {
+                    selected_language = OVERLAY_LANGUAGE_ZH;
+                    language_changed = true;
+                }
+                OVERLAY_TRACE_UI_ITEM("language_zh", selected_language == OVERLAY_LANGUAGE_ZH);
+                ImGui::SameLine();
+                if (ImGui::RadioButton("English", selected_language == OVERLAY_LANGUAGE_EN)) {
+                    selected_language = OVERLAY_LANGUAGE_EN;
+                    language_changed = true;
+                }
+                OVERLAY_TRACE_UI_ITEM("language_en", selected_language == OVERLAY_LANGUAGE_EN);
+                if (language_changed) {
+                    g_config.language = selected_language;
+                    detect_system_language(g_config.language);
+                    settings_changed = true;
+                }
+            }
+
+            ImGui::SetNextItemWidth(230.0f * settings_scale);
+            if (ImGui::InputText(LOC("自定义标题", "Custom title"), g_config.custom_title,
+                                 sizeof(g_config.custom_title), ImGuiInputTextFlags_None)) {
+                settings_changed = true;
+            }
+            OVERLAY_TRACE_UI_ITEM("custom_title", ImGui::IsItemActive());
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                overlay_trim_title(g_config.custom_title);
+                settings_changed = true;
+            }
+            small_hint("留空时使用当前语言的默认标题。", "Leave empty to use the default title.");
+
             float a = g_config.alpha;
             if (ImGui::SliderFloat(LOC("窗口透明度", "Window opacity"), &a, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_None)) settings_changed = true;
             float ta = g_config.text_alpha;
@@ -1931,6 +2129,58 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             if (any_low && !g_config.dangerous_alpha_allowed) {
                 ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f),
                     LOC("文字透明度不低于 0.2。\n勾选后可调低。", "Text opacity has a minimum of 0.2.\nCheck to allow lower values."));
+            }
+
+            /* Status swatches open the built-in RGB picker; each change is
+             * applied to the live overlay and saved immediately. */
+            ImGui::TextUnformatted(LOC("状态颜色（单击色块修改）", "Status colors (click a swatch)"));
+            {
+                static int popup_state = -1;
+                const int order[OVERLAY_STATE_COLOR_COUNT] = {
+                    OVERLAY_STATE_TALKING, OVERLAY_STATE_WHISPER, OVERLAY_STATE_SHOUT,
+                    OVERLAY_STATE_MUTED, OVERLAY_STATE_IDLE
+                };
+                const float swatch_size = 22.0f * settings_scale;
+                for (int n = 0; n < OVERLAY_STATE_COLOR_COUNT; n++) {
+                    int state = order[n];
+                    if (n > 0) ImGui::SameLine(0.0f, 10.0f * settings_scale);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(ui_text_status(state));
+                    ImGui::SameLine(0.0f, 5.0f * settings_scale);
+                    ImVec4 swatch(g_config.state_colors[state][0], g_config.state_colors[state][1],
+                                  g_config.state_colors[state][2], 1.0f);
+                    char color_id[32];
+                    snprintf(color_id, sizeof(color_id), "##state_color_%d", state);
+                    if (ImGui::ColorButton(color_id, swatch, ImGuiColorEditFlags_NoAlpha,
+                                           ImVec2(swatch_size, swatch_size))) {
+                        popup_state = state;
+                        ImGui::OpenPopup("##state_color_popup");
+                        overlay_request_ui_frames(2);
+                    }
+                    char trace_name[48];
+                    snprintf(trace_name, sizeof(trace_name), "color_%s", k_overlay_color_keys[state]);
+                    OVERLAY_TRACE_UI_ITEM(trace_name, popup_state == state && ImGui::IsPopupOpen("##state_color_popup"));
+                }
+
+                if (popup_state >= 0 && popup_state < OVERLAY_STATE_COLOR_COUNT
+                    && ImGui::BeginPopup("##state_color_popup")) {
+                    ImGui::TextUnformatted(ui_text_status(popup_state));
+                    ImGui::SetNextItemWidth(240.0f * settings_scale);
+                    ImGuiColorEditFlags picker_flags = ImGuiColorEditFlags_NoAlpha
+                        | ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_Uint8
+                        | ImGuiColorEditFlags_PickerHueBar | ImGuiColorEditFlags_InputRGB;
+                    if (ImGui::ColorPicker3("##state_color_picker", g_config.state_colors[popup_state], picker_flags)) {
+                        settings_changed = true;
+                    }
+                    overlay_config_t def = overlay_config_default();
+                    if (ImGui::SmallButton(LOC("恢复默认颜色", "Reset color"))) {
+                        memcpy(g_config.state_colors[popup_state], def.state_colors[popup_state],
+                               sizeof(g_config.state_colors[popup_state]));
+                        settings_changed = true;
+                    }
+                    OVERLAY_TRACE_UI_ITEM("color_reset", false);
+                    ImGui::EndPopup();
+                }
             }
 
             if (ImGui::SliderFloat(LOC("缩放", "Scale"), &g_config.window_scale, 1.0f, 4.0f, "%.1f", ImGuiSliderFlags_None)) {
@@ -2301,6 +2551,10 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 g_config.idle_timeout_seconds = def.idle_timeout_seconds;
                 g_config.show_current_channel_only = def.show_current_channel_only;
                 g_config.mumble_logging_enabled = def.mumble_logging_enabled;
+                g_config.language = def.language;
+                g_config.custom_title[0] = '\0';
+                memcpy(g_config.state_colors, def.state_colors, sizeof(g_config.state_colors));
+                detect_system_language(g_config.language);
                 g_config.hotkey_toggle_vk   = def.hotkey_toggle_vk;
                 g_config.hotkey_toggle_mods = def.hotkey_toggle_mods;
                 g_config.hotkey_show_vk     = def.hotkey_show_vk;

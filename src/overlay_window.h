@@ -15,6 +15,22 @@
  * setting: all rows remain scrollable below the pinned "more" separator. */
 #define OVERLAY_MAX_POLL_USERS 1024
 
+/* UI language, appearance limits and state indexes. */
+#define OVERLAY_TITLE_MAX_BYTES 64
+#define OVERLAY_STATE_COLOR_COUNT 5
+enum {
+    OVERLAY_LANGUAGE_AUTO = 0,
+    OVERLAY_LANGUAGE_ZH   = 1,
+    OVERLAY_LANGUAGE_EN   = 2
+};
+enum {
+    OVERLAY_STATE_IDLE    = 0,
+    OVERLAY_STATE_TALKING = 1,
+    OVERLAY_STATE_WHISPER = 2,
+    OVERLAY_STATE_SHOUT   = 3,
+    OVERLAY_STATE_MUTED   = 4
+};
+
 /* Result codes for overlay_window_init */
 #define OW_OK         0
 #define OW_ERR_GLFW   1
@@ -44,6 +60,11 @@ typedef struct {
     int   idle_timeout_seconds; /* seconds before a passive user is pruned (only when show_recent_speakers) */
     bool  show_current_channel_only; /* only show users in the same channel as local user */
     bool  mumble_logging_enabled; /* whether to print log messages via MumbleAPI */
+
+    /* ---- Appearance customization (persisted) ---- */
+    int   language;               /* OVERLAY_LANGUAGE_AUTO / ZH / EN */
+    char  custom_title[OVERLAY_TITLE_MAX_BYTES]; /* UTF-8 heading; empty = localized default */
+    float state_colors[OVERLAY_STATE_COLOR_COUNT][3]; /* RGB 0..1, indexed by Mumble talking state */
 
     /* ---- Global hotkeys (saved as Win32 VK + modifiers) ---- */
     int   hotkey_toggle_vk;       /* Win32 virtual-key code for toggle passthrough (0 = unset) */
