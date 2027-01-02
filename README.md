@@ -6,10 +6,10 @@ A Mumble overlay plugin that displays active speakers in real time.
 
 ## Features
 
-- Indicators for talking, whispering, shouting, and locally muted speakers
-- Priority sorting with optional FIFO order, reorder cooldown, idle fade-out, and channel filtering
-- Adjustable opacity, UI scale, always-on-top, and mouse passthrough
-- Automatic EN/CN localization
+- Customizable status colours and labels for talking, whispering, shouting, muted speech, and idle
+- Stable speaker rows with optional fixed order, idle fade-out, and channel filtering
+- Adjustable opacity, UI scale, always-on-top, mouse passthrough, and custom title
+- Automatic or manual EN/CN localization
 
 ## Installation
 
@@ -25,6 +25,8 @@ Manual install on Windows: copy `plugin.dll` to `%APPDATA%\Mumble\Mumble\Plugins
 
 The overlay appears automatically when the plugin loads.
 
+![Default overlay](docs/screenshots/main.png) ![Overflow and transparent mode](docs/screenshots/more-transparent.png) ![Custom title and colour](docs/screenshots/example-custom-color.png)
+
 ### Mouse Passthrough and Hotkeys
 
 Enabling `Mouse passthrough` hides the title bar and lets clicks pass through to underlying windows.
@@ -38,22 +40,13 @@ Bindings require at least one modifier (`Ctrl`, `Alt`, or `Shift`), cannot share
 
 ### Display and Settings
 
-Users sort into three groups: active speakers -> recently stopped -> never spoken. Locally muted users still count as active while transmitting and appear as `Muted`.
+Users sort as active -> recently stopped -> never spoken.
 
-Non-obvious display and sorting behavior:
+Users already in `Visible speakers` keep their slots while outside speakers replace the least recently spoken row.
 
-- `First in, first out (FIFO)`: keeps active speakers in the order they started talking instead of placing the newest speaker on top.
-- `Reorder cooldown (s)`: keeps existing rows in place during cooldown while appending newcomers at the bottom.
-- `Show recently speaking users`: fades stopped speakers to `Idle user opacity` and hides them after `Idle timeout (s)`.
-- `Allow risky opacity`: unlocks `Text opacity` and `Idle user opacity` below `0.2`.
-- `Scale`: scales the entire UI, and adapts automatically across monitors with different DPIs.
-- Fonts: uses Segoe UI with Microsoft YaHei (or another system CJK font). If unavailable, the embedded fallback font lacks CJK coverage.
+Unchecking `Always show all users` reveals recent-speaker fade-out and idle timeout options.
 
-### Framerate Control
-
-While `Settings` is closed, the overlay only redraws on demand.
-
-See [Technical Notes](docs/TECHNICAL.md#framerate-control) for implementation details.
+![Settings panel](docs/screenshots/settings.png)
 
 ## Troubleshooting and Config
 
@@ -95,7 +88,7 @@ cmake --build build
 ./build/overlay_test
 ```
 
-See [Technical Notes](docs/TECHNICAL.md) for threading, hotkey registration, and GLFW wrapper details.
+See [Technical Notes](docs/TECHNICAL.md) for rendering, threading, hotkey registration, and font fallback details.
 
 ## License
 
