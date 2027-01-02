@@ -2101,8 +2101,10 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             }
 
             ImGui::SetNextItemWidth(230.0f * settings_scale);
-            if (ImGui::InputText(LOC("自定义标题", "Custom title"), g_config.custom_title,
-                                 sizeof(g_config.custom_title), ImGuiInputTextFlags_None)) {
+            if (ImGui::InputTextWithHint(LOC("自定义标题", "Custom title"),
+                                         LOC("默认：说话列表", "Default: Speaking Users"),
+                                         g_config.custom_title, sizeof(g_config.custom_title),
+                                         ImGuiInputTextFlags_None)) {
                 settings_changed = true;
             }
             OVERLAY_TRACE_UI_ITEM("custom_title", ImGui::IsItemActive());
@@ -2110,7 +2112,6 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 overlay_trim_title(g_config.custom_title);
                 settings_changed = true;
             }
-            small_hint("留空时使用当前语言的默认标题。", "Leave empty to use the default title.");
 
             float a = g_config.alpha;
             if (ImGui::SliderFloat(LOC("窗口透明度", "Window opacity"), &a, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_None)) settings_changed = true;
@@ -2133,7 +2134,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
             /* Status swatches open the built-in RGB picker; each change is
              * applied to the live overlay and saved immediately. */
-            ImGui::TextUnformatted(LOC("状态颜色（单击色块修改）", "Status colors (click a swatch)"));
+            ImGui::TextUnformatted(LOC("状态颜色", "Status colors"));
             {
                 static int popup_state = -1;
                 const int order[OVERLAY_STATE_COLOR_COUNT] = {
@@ -2214,11 +2215,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             if (ImGui::SliderInt(LOC("可见发言人数", "Visible speakers"), &g_config.max_visible_speakers, 1, 64, "%d", ImGuiSliderFlags_None)) settings_changed = true;
 
             if (ImGui::Checkbox(LOC("不重排（固定顺序）", "No reorder (fixed order)"), &g_config.fixed_speaker_order)) settings_changed = true;
-            small_hint("已有位置保持不动；列表外的人持续发言满 0.2 秒后，替换最久未发言的一行。",
-                       "Existing rows stay in place; an outside speaker replaces the least recently spoken row after talking continuously for 0.2 s.");
+            OVERLAY_TRACE_UI_ITEM("fixed_order", g_config.fixed_speaker_order);
+            small_hint("列表外有人持续发言时，替换最久未发言的一行。",
+                       "When someone outside the list keeps speaking, they replace the least recently spoken row.");
             if (g_config.fixed_speaker_order) {
-                small_hint("按首次出现的先后固定排列，新加入者排在末尾。",
-                           "Rows keep first-seen order; new users are appended at the end.");
+                small_hint("按首次出现的先后固定排列。",
+                           "Rows keep first-seen order.");
             }
 
             if (ImGui::Checkbox(LOC("一直显示所有用户", "Always show all users"), &g_config.show_all_users)) {
