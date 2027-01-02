@@ -80,17 +80,27 @@ void speaking_users_set_user_channel(uint32_t user_id, int32_t channel_id);
 void speaking_users_remove(uint32_t user_id);
 
 /*
- * Read-only sorted snapshot. Never creates, removes or mutates records.
- * Only named records are returned. Records are ordered:
- *   1. active (non-passive) users first, most recently started speech first;
- *   2. then users who spoke before, most recently stopped first;
- *   3. then never-spoken users in stable join order.
- * TALKING_MUTED is active for ordering and timeout purposes.
+ * Read-only snapshot in stable first-seen (join_seq) order. Never creates,
+ * removes or mutates records. Only named records visible in `mode` are
+ * returned. Speech state and timestamps are reported for the caller's
+ * ordering policy but never reorder this snapshot.
+ * TALKING_MUTED is active for visibility and timeout purposes.
  *
  * `max_count` is the capacity of out_array; returns the number written.
  */
 int speaking_users_get_visible(speaking_user_t *out_array, int max_count,
                                su_visible_mode_t mode, uint64_t now_ms,
                                int idle_timeout_seconds);
+
+/*
+ * Given the rows returned by a recent-mode poll, return the earliest absolute
+ * monotonic millisecond at which a currently visible stopped speaker expires.
+ * Active speakers and never-spoken users never expire. Returns 0 if no row has
+ * an upcoming expiry. Used by the event-driven renderer to sleep exactly until
+ * the next row must disappear.
+ */
+uint64_t speaking_users_next_recent_expiry(const speaking_user_t *visible_rows,
+                                           int count, uint64_t now_ms,
+                                           int idle_timeout_seconds);
 
 #endif /* SPEAKING_USERS_H */

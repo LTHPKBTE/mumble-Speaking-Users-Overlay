@@ -27,8 +27,15 @@ int render_thread_start(const overlay_config_t *cfg,
 void render_thread_stop(void);
 
 /*
- * Returns true while the render thread is running.
+ * Returns true once window initialisation has completed and the frame loop is
+ * active.
  */
 bool render_thread_is_running(void);
+
+/*
+ * Returns true from the moment start() claims the worker until it has fully
+ * exited. Use this to avoid starting a second worker during initialisation.
+ */
+bool render_thread_is_active(void);
 
 #endif /* RENDER_THREAD_H */

@@ -15,6 +15,22 @@
  * setting: all rows remain scrollable below the pinned "more" separator. */
 #define OVERLAY_MAX_POLL_USERS 1024
 
+/* UI language, appearance limits and state indexes. */
+#define OVERLAY_TITLE_MAX_BYTES 64
+#define OVERLAY_STATE_COLOR_COUNT 5
+enum {
+    OVERLAY_LANGUAGE_AUTO = 0,
+    OVERLAY_LANGUAGE_ZH   = 1,
+    OVERLAY_LANGUAGE_EN   = 2
+};
+enum {
+    OVERLAY_STATE_IDLE    = 0,
+    OVERLAY_STATE_TALKING = 1,
+    OVERLAY_STATE_WHISPER = 2,
+    OVERLAY_STATE_SHOUT   = 3,
+    OVERLAY_STATE_MUTED   = 4
+};
+
 /* Result codes for overlay_window_init */
 #define OW_OK         0
 #define OW_ERR_GLFW   1
@@ -35,7 +51,8 @@ typedef struct {
     float window_scale;       /* content scale factor (0.25 – 4.0) */
     bool  mouse_passthrough;  /* whether clicks pass through the main overlay (not settings) */
     bool  always_on_top;      /* window stays on top of others */
-    int   max_visible_speakers; /* max "recent" speakers shown at top before scroll */
+    int   max_visible_speakers; /* pinned roster size before "More" */
+    bool  fixed_speaker_order;  /* no replacement: keep stable first-seen order */
     bool  dangerous_alpha_allowed; /* allow alpha below 0.2 */
     bool  show_all_users;       /* always show all known users (never prune) */
     bool  show_recent_speakers; /* show recently-speaking users dimmed (only when !show_all_users) */
@@ -43,12 +60,11 @@ typedef struct {
     int   idle_timeout_seconds; /* seconds before a passive user is pruned (only when show_recent_speakers) */
     bool  show_current_channel_only; /* only show users in the same channel as local user */
     bool  mumble_logging_enabled; /* whether to print log messages via MumbleAPI */
-    bool  debug_show_fps;         /* print FPS to Mumble log every 10 seconds (debug) */
-    bool  vsync_enabled;          /* use vsync for frame pacing (off by default, warns about driver busy-wait) */
-    int   fps_passthrough;        /* target FPS when mouse passthrough is active (15-400) */
-    int   fps_clickable;          /* target FPS when window is clickable (15-400) */
-    int   fps_settings_open;      /* target FPS when settings panel is open (15-400, highest priority) */
-    bool  auto_detect_refresh;    /* auto-detect monitor refresh rate for clickable/settings FPS */
+
+    /* ---- Appearance customization (persisted) ---- */
+    int   language;               /* OVERLAY_LANGUAGE_AUTO / ZH / EN */
+    char  custom_title[OVERLAY_TITLE_MAX_BYTES]; /* UTF-8 heading; empty = localized default */
+    float state_colors[OVERLAY_STATE_COLOR_COUNT][3]; /* RGB 0..1, indexed by Mumble talking state */
 
     /* ---- Global hotkeys (saved as Win32 VK + modifiers) ---- */
     int   hotkey_toggle_vk;       /* Win32 virtual-key code for toggle passthrough (0 = unset) */
@@ -77,7 +93,19 @@ typedef int (*overlay_poll_speakers_fn)(void *userdata,
                                         /* out: */ uint32_t *user_ids,
                                         /* out: */ char (*names)[128],
                                         /* out: */ int *states,
-                                        int max_count);
+                                        /* out: */ uint64_t *activity_ms,
+                                        int max_count,
+                                        /* out: */ uint64_t *next_deadline_ms);
+
+#ifdef OVERLAY_STANDALONE_TEST
+/* Harness-only snapshot trace, enabled with OVERLAY_TEST_ORDER_TRACE=1. */
+void overlay_test_trace_order(uint64_t now_ms, int connected, int frozen, int hold_pending,
+                              int fixed, int pinned, int pending, int display_count,
+                              const int *row_source, const uint32_t *user_ids, const int *states);
+#define OVERLAY_TRACE_ORDER(...) overlay_test_trace_order(__VA_ARGS__)
+#else
+#define OVERLAY_TRACE_ORDER(...) ((void)0)
+#endif
 
 /*
  * Log callback — called by the overlay window to report errors/warnings.
@@ -98,6 +126,21 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata);
  * Thread-safe: only sets a flag, read by the render thread.
  */
 void overlay_window_request_show(void);
+
+/*
+ * Update whether Mumble is synchronized to a server. Thread-safe: only sets
+ * an atomic flag read by the render thread. When false, the main panel shows
+ * a localized not-connected placeholder instead of the speaker list.
+ */
+void overlay_window_set_connected(bool connected);
+
+/*
+ * Wake the render thread so it redraws (and re-evaluates deadlines) even while
+ * the event-driven loop is suspended. Thread-safe; call after Mumble callback
+ * state changes or when requesting show/reset. May be called before the window
+ * has finished initialising.
+ */
+void overlay_window_request_redraw(void);
 
 /*
  * Request the overlay window position to be reset to defaults.

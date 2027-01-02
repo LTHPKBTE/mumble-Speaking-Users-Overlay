@@ -12,11 +12,14 @@
  */
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
+#include "misc/freetype/imgui_freetype.h"
 
 #include <GLFW/glfw3.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,18 +27,15 @@
 #include <string>
 
 #include <windows.h>
-#include <mmsystem.h>    /* timeBeginPeriod / timeEndPeriod for fallback timer */
-#pragma comment(lib, "winmm.lib")
 
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
 
-/* ---- Overlay internal header ---- */
+/* ---- Overlay internal headers ---- */
 #include "overlay_window.h"
-
-/* Forward-declare wrapper stats (don't include glfw_attrib_wrapper.h — its macro
- * would redirect glfwSetWindowAttrib in apply_config_to_window()). */
-bool OverlayGlfwAttribGetStats(long long *out_skipped, long long *out_passed);
+#include "display_order.h"
+#include "inspect_hold.h"
+#include "monotonic_clock.h"
 
 /* ========================================================================
  * Log callback — set by plugin.c to forward messages to Mumble
@@ -62,8 +62,32 @@ void overlay_window_set_log_callback(overlay_log_fn fn) {
  * Localisation: detect system language
  * ======================================================================== */
 static int g_lang_is_chinese = 0;
+static overlay_config_t g_config;
 
-static void detect_system_language(void) {
+static void detect_system_language(int language_mode) {
+    if (language_mode == OVERLAY_LANGUAGE_ZH) {
+        g_lang_is_chinese = 1;
+        return;
+    }
+    if (language_mode == OVERLAY_LANGUAGE_EN) {
+        g_lang_is_chinese = 0;
+        return;
+    }
+#ifdef OVERLAY_STANDALONE_TEST
+    /* Test harness only: choose the automatic-detection result on one desktop. */
+    char test_lang[16];
+    DWORD test_lang_len = GetEnvironmentVariableA("OVERLAY_TEST_LANGUAGE", test_lang, sizeof(test_lang));
+    if (test_lang_len > 0 && test_lang_len < sizeof(test_lang)) {
+        if (_stricmp(test_lang, "en") == 0) {
+            g_lang_is_chinese = 0;
+            return;
+        }
+        if (_stricmp(test_lang, "zh") == 0) {
+            g_lang_is_chinese = 1;
+            return;
+        }
+    }
+#endif
     LANGID langID = GetUserDefaultUILanguage();
     WORD primary  = PRIMARYLANGID(langID);
     g_lang_is_chinese = (primary == LANG_CHINESE
@@ -76,6 +100,9 @@ static void detect_system_language(void) {
 /* Shared UI strings. Keeping one definition per label means wording changes
  * happen in one place and the renderer/layout code reuse the same string. */
 static const char *ui_text_title(void) {
+    const char *custom = g_config.custom_title;
+    while (*custom == ' ' || *custom == '\t') custom++;
+    if (*custom != '\0') return custom;
     return LOC("说话列表", "Speaking Users");
 }
 
@@ -92,7 +119,7 @@ static const char *ui_text_status(int state) {
         case 1: return LOC("说话", "Talking");
         case 2: return LOC("密语", "Whisper");
         case 3: return LOC("喊话", "Shout");
-        case 4: return LOC("静音说话", "Muted");
+        case 4: return LOC("静音", "Muted");
         default: return LOC("空闲", "Idle");
     }
 }
@@ -101,11 +128,14 @@ static const char *ui_text_more(void) {
     return LOC("--- 更多 ---", "--- More ---");
 }
 
+static const char *ui_text_not_connected(void) {
+    return LOC("暂未连接任何服务器", "Not connected to any server.");
+}
+
 /* ========================================================================
  * Internal state
  * ======================================================================== */
 static GLFWwindow      *g_window         = NULL;
-static overlay_config_t g_config;
 static bool             g_settings_open  = false;
 static bool             g_first_frame    = true;
 static bool             g_window_hidden  = false;   /* user clicked close */
@@ -115,24 +145,40 @@ static bool             g_user_saw_speaking_after_hide = false;
 /* ---- Request flags (set from Mumble main thread, consumed by render thread) ---- */
 static volatile bool    g_request_show          = false;
 static volatile bool    g_request_reset_position = false;
+static volatile LONG    g_server_connected      = 0; /* set from Mumble thread, read by renderer */
 
-/* ---- Display change flag (set by WM_DISPLAYCHANGE in window proc) ---- */
-static volatile bool    g_display_changed       = false;
+/* ---- Event-driven wake-up. Auto-reset event signalled by Mumble callbacks. ---- */
+static HANDLE           g_redraw_event          = NULL;
+static volatile LONG    g_redraw_pending        = 0; /* request arrived before event creation */
+
+/* ---- DPI / FreeType font state ---- */
+static UINT             g_window_dpi            = 96;
+static float            g_dpi_scale             = 1.0f;
+static bool             g_dpi_change_pending    = false;
+static bool             g_font_rebuild_pending  = false;
+static bool             g_freetype_loader_set   = false;
 
 /* ---- RegisterHotKey conflict flag — triggers settings auto-popup on first frame ---- */
 static volatile bool    g_hotkey_conflict_on_init = false;
 
-/* ---- Legacy VSync flag — old config had VSync on; force off + warn on first frame ---- */
-static volatile bool    g_vsync_legacy_warning    = false;
-static bool             g_was_legacy_upgrade      = false;  /* persists after popup, for UI warning */
-
 /* ---- Optimization: cached values to avoid redundant work ---- */
 static bool   g_last_topmost     = true;    /* last always_on_top for viewport mgmt */
+static HWND   g_settings_hwnd_placed = NULL; /* detached Settings window already positioned */
+static HWND   g_settings_hwnd_pending = NULL;
+static int    g_settings_pending_frames = 0;
+static int    g_settings_placed_x = 0;
+static int    g_settings_placed_y = 0;
 
 /* ---- User list scrolling / activity state ---- */
 static double  g_last_mouse_activity_time = 0.0; /* ImGui::GetTime() of last hover/scroll */
 static bool    g_scrolled_by_user         = false; /* user manually scrolled */
 static float   g_last_scroll_y            = 0.0f;  /* last known scroll position */
+
+/* ---- Sticky visible roster and event-driven debounce state ---- */
+static display_order_t g_display_order;
+static bool            g_order_fixed_mode = false;
+static int             g_order_visible_capacity = 0;
+static inspect_hold_t  g_inspect_hold;
 
 /* ---- Drag state (smooth window dragging) ---- */
 static bool    g_drag_active  = false;
@@ -144,33 +190,13 @@ static float   g_drag_mouse_y = 0.0f;
 /* ---- Height auto-sizing ---- */
 static int     g_last_content_h = 0;
 
-/* ---- Debug FPS periodic logging ---- */
-static double  g_last_fps_log_time = 0.0;
-
-/* ---- Per-frame profiling (always active, only logged when debug_show_fps is on) ---- */
-#define PROF_SAMPLES 5
-static LARGE_INTEGER g_prof_freq;
-static LARGE_INTEGER g_prof_t0;
-static LARGE_INTEGER g_prof_t1[PROF_SAMPLES];
-static int           g_prof_idx = 0;
-static void prof_tick(void) {
-    if (g_prof_idx < PROF_SAMPLES) {
-        QueryPerformanceCounter(&g_prof_t1[g_prof_idx]);
-        g_prof_idx++;
-    }
-}
-/* Always reset at frame start — QPC is ~20 ns, negligible overhead. */
-#define PROF_BEGIN() do { g_prof_idx = 0; QueryPerformanceCounter(&g_prof_t0); } while(0)
-#define PROF_TICK() prof_tick()
-
-/* ---- High-resolution waitable timer (replaces Sleep + timeBeginPeriod) ---- */
-static HANDLE  g_frame_timer = NULL;
-static bool    g_using_time_period = false;  /* true if fallback timer needed timeBeginPeriod */
-static void cleanup_time_period(void);  /* forward decl — defined near shutdown */
-
-/* ---- Current effective target interval (determined each frame from priority rules) ---- */
-static double  g_frame_target_interval = 0.0;
-static double  g_last_frame_time       = 0.0;
+/* ---- Redraw scheduling ----
+ * followup_frames counts transient frames still owed after the current one
+ * (layout settling, viewport placement, font rebuilds). Timed redraws such as
+ * the text cursor blink are handled separately through a monotonic deadline. */
+#define OVERLAY_UI_SETTLE_FRAMES 8u
+static uint32_t g_ui_followup_frames = 0;
+static bool     g_ui_settings_was_open = false;
 
 /* ---- Global hotkeys: RegisterHotKey ---- */
 #define HOTKEY_ID_TOGGLE         100
@@ -224,50 +250,242 @@ static void unregister_all_hotkeys(void);
 
 static float clamp01f(float v);
 static ImVec4 with_text_alpha(ImVec4 color);
+static void overlay_rebuild_fonts_and_style(void);
+static bool overlay_handle_font_rebuilds(void);
+static void overlay_update_settings_window(void);
+static void overlay_request_ui_frames(uint32_t frames);
+static void overlay_wait_for_work(uint32_t timeout_ms);
+static DWORD overlay_next_wake_timeout_ms(uint64_t poll_deadline_ms, uint64_t order_deadline_ms,
+                                          uint64_t ui_deadline_ms);
 
 /* ========================================================================
- * Font: load CJK glyphs for Chinese / Japanese / Korean
+ * Fonts: FreeType + LightHinting, system Segoe UI + Microsoft YaHei
  * ======================================================================== */
-static void load_cjk_font(void) {
-    ImGuiIO& io = ImGui::GetIO();
+#define OVERLAY_FONT_BASE_SIZE 16.0f
 
-    /* List of candidate CJK font paths (tried in order) */
-    static const char *candidates[] = {
-        "C:/Windows/Fonts/msyh.ttc",       /* Microsoft YaHei */
-        "C:/Windows/Fonts/msyhbd.ttc",     /* Microsoft YaHei Bold */
-        "C:/Windows/Fonts/simhei.ttf",     /* SimHei */
-        "C:/Windows/Fonts/simsun.ttc",     /* SimSun */
-        "C:/Windows/Fonts/yahei.ttf",      /* alternative */
+/* Latin, punctuation and symbols are taken from Segoe UI. */
+static const ImWchar k_overlay_latin_ranges[] = {
+    0x0020, 0x00FF,   /* Basic Latin + Latin-1 Supplement */
+    0x0100, 0x024F,   /* Latin Extended-A/B */
+    0x2000, 0x206F,   /* General Punctuation */
+    0x20A0, 0x20CF,   /* Currency Symbols */
+    0x2190, 0x21FF,   /* Arrows */
+    0x2200, 0x22FF,   /* Mathematical Operators */
+    0x2460, 0x24FF,   /* Enclosed Alphanumerics */
+    0x2500, 0x257F,   /* Box Drawing */
+    0x25A0, 0x25FF,   /* Geometric Shapes (includes the row bullet) */
+    0x2600, 0x26FF,   /* Miscellaneous Symbols */
+    0x2700, 0x27BF,   /* Dingbats */
+    0
+};
+
+/* CJK punctuation, kana, ideographs and fullwidth forms come from YaHei. */
+static const ImWchar k_overlay_cjk_ranges[] = {
+    0x2E80, 0x2EFF,   /* CJK Radicals Supplement */
+    0x3000, 0x30FF,   /* CJK Symbols and Punctuation + Hiragana/Katakana */
+    0x3100, 0x312F,   /* Bopomofo */
+    0x3190, 0x31FF,   /* Kanbun, Bopomofo Extended, Katakana Phonetic Extensions */
+    0x3200, 0x32FF,   /* Enclosed CJK Letters and Months */
+    0x3400, 0x4DBF,   /* CJK Unified Ideographs Extension A */
+    0x4E00, 0x9FFF,   /* CJK Unified Ideographs */
+    0xF900, 0xFAFF,   /* CJK Compatibility Ideographs */
+    0xFE10, 0xFE1F,   /* Vertical Forms */
+    0xFE30, 0xFE4F,   /* CJK Compatibility Forms */
+    0xFF00, 0xFFEF,   /* Halfwidth and Fullwidth Forms */
+    0
+};
+
+/* Used only if Segoe UI is unavailable and YaHei has to become the primary. */
+static const ImWchar k_overlay_all_ranges[] = {
+    0x0020, 0x024F,
+    0x2000, 0x206F,
+    0x20A0, 0x20CF,
+    0x2190, 0x22FF,
+    0x2460, 0x257F,
+    0x25A0, 0x27BF,
+    0x2E80, 0x2EFF,
+    0x3000, 0x32FF,
+    0x3400, 0x4DBF,
+    0x4E00, 0x9FFF,
+    0xF900, 0xFAFF,
+    0xFE10, 0xFE1F,
+    0xFE30, 0xFE4F,
+    0xFF00, 0xFFEF,
+    0
+};
+
+static std::string system_font_path(const char *filename) {
+    char windir[MAX_PATH];
+    UINT len = GetWindowsDirectoryA(windir, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return std::string();
+    std::string path(windir);
+    path += "\\Fonts\\";
+    path += filename;
+    return path;
+}
+
+static bool font_file_available(const std::string &path) {
+    if (path.empty()) return false;
+    DWORD attrs = GetFileAttributesA(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+/* LightHinting stays in FreeType's grayscale FT_RENDER_MODE_NORMAL path.
+ * Do not add LCD or LCD_V targets: subpixel coverage is unsuitable for a
+ * transparent, composited overlay. */
+static ImFontConfig overlay_font_config(void) {
+    ImFontConfig cfg;
+    cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
+    cfg.FontNo = 0;
+    cfg.OversampleH = 1;
+    cfg.OversampleV = 1;
+    return cfg;
+}
+
+/*
+ * (Re)build the atlas and derived style metrics for the current DPI and user
+ * scale. Called once before the first frame and between frames whenever DPI
+ * changes or the user's scale setting is committed.
+ */
+static void overlay_rebuild_fonts_and_style(void) {
+    ImGuiIO& io = ImGui::GetIO();
+    ImFontAtlas* atlas = io.Fonts;
+
+    float dpi_scale = (float)g_window_dpi / 96.0f;
+    if (dpi_scale < 0.75f) dpi_scale = 0.75f;
+    if (dpi_scale > 4.0f)  dpi_scale = 4.0f;
+    float user_scale = g_config.window_scale;
+    if (user_scale < 1.0f) user_scale = 1.0f;
+    if (user_scale > 4.0f) user_scale = 4.0f;
+    float ui_scale = dpi_scale * user_scale;
+    if (ui_scale > 8.0f) ui_scale = 8.0f;
+    float font_px = OVERLAY_FONT_BASE_SIZE * ui_scale;
+
+    if (!g_freetype_loader_set) {
+        atlas->SetFontLoader(ImGuiFreeType::GetFontLoader());
+        g_freetype_loader_set = true;
+    }
+    atlas->FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
+    atlas->ClearFonts();
+
+    ImFontConfig primary_cfg = overlay_font_config();
+    ImFont* primary = NULL;
+    const char* primary_name = NULL;
+    const char* cjk_name = NULL;
+
+    /* Preferred: Segoe UI for Latin/symbols, with YaHei merged for CJK. */
+    std::string segoe_path = system_font_path("segoeui.ttf");
+    if (font_file_available(segoe_path)) {
+        primary = atlas->AddFontFromFileTTF(segoe_path.c_str(), font_px, &primary_cfg,
+                                            k_overlay_latin_ranges);
+        if (primary != NULL) primary_name = "segoeui.ttf";
+    }
+
+    static const char* cjk_candidates[] = {
+        "msyh.ttc",      /* Microsoft YaHei */
+        "msyhbd.ttc",    /* Microsoft YaHei Bold */
+        "simhei.ttf",    /* SimHei */
+        "simsun.ttc",    /* SimSun */
         NULL
     };
 
-    /* First, ensure default font is loaded so we have ASCII glyphs */
-    io.Fonts->AddFontDefault();
-
-    ImFontConfig config;
-    config.MergeMode   = true;
-    config.FontDataOwnedByAtlas = false;
-    /* Slightly reduced glyph ranges to keep atlas size manageable */
-    static const ImWchar ranges[] = {
-        0x0020, 0x00FF,   /* Basic Latin + Latin-1 Supplement */
-        0x0100, 0x024F,   /* Latin Extended-A/B */
-        0x2000, 0x206F,   /* General Punctuation */
-        0x3000, 0x30FF,   /* CJK Symbols, Hiragana, Katakana */
-        0x4E00, 0x9FFF,   /* CJK Unified Ideographs */
-        0xFF00, 0xFFEF,   /* Fullwidth forms */
-        0
-    };
-
-    for (int i = 0; candidates[i] != NULL; i++) {
-        ImFont *font = io.Fonts->AddFontFromFileTTF(candidates[i], 16.0f, &config, ranges);
-        if (font != NULL) {
-            OW_LOGF("Loaded CJK font: %s", candidates[i]);
-            return; /* success */
+    if (primary != NULL) {
+        for (int i = 0; cjk_candidates[i] != NULL; i++) {
+            std::string cjk_path = system_font_path(cjk_candidates[i]);
+            if (!font_file_available(cjk_path)) continue;
+            ImFontConfig merge_cfg = overlay_font_config();
+            merge_cfg.MergeMode = true;
+            if (atlas->AddFontFromFileTTF(cjk_path.c_str(), font_px, &merge_cfg,
+                                          k_overlay_cjk_ranges) != NULL) {
+                cjk_name = cjk_candidates[i];
+                break;
+            }
+        }
+    } else {
+        /* No Segoe UI: try a system CJK font as the primary face. */
+        for (int i = 0; cjk_candidates[i] != NULL; i++) {
+            std::string cjk_path = system_font_path(cjk_candidates[i]);
+            if (!font_file_available(cjk_path)) continue;
+            primary = atlas->AddFontFromFileTTF(cjk_path.c_str(), font_px, &primary_cfg,
+                                                k_overlay_all_ranges);
+            if (primary != NULL) {
+                primary_name = cjk_candidates[i];
+                cjk_name = cjk_candidates[i];
+                break;
+            }
         }
     }
 
-    /* No CJK font found – not a fatal error; non-ASCII will show as fallback */
-    OW_LOG("No CJK font found, non-ASCII glyphs unavailable");
+    if (primary == NULL) {
+        /* Last resort: ImGui's embedded vector font, still through FreeType. */
+        ImFontConfig fallback_cfg = overlay_font_config();
+        primary = atlas->AddFontDefaultVector(&fallback_cfg);
+        primary_name = "embedded default font";
+        OW_LOG("System fonts unavailable; using embedded vector font (CJK glyphs unavailable)");
+    }
+
+    io.FontDefault = NULL;
+
+    /* Rebuild from fresh defaults so repeated DPI changes never compound
+     * padding or rounding. window_scale now scales the whole UI, not just text. */
+    ImGuiStyle fresh;
+    fresh.ScaleAllSizes(ui_scale);
+    fresh.FontSizeBase = font_px;
+    fresh.FontScaleMain = 1.0f;
+    fresh.FontScaleDpi = 1.0f;
+    fresh.Alpha = 1.0f;
+    fresh.Colors[ImGuiCol_WindowBg].w = clamp01f(g_config.alpha);
+    fresh.Colors[ImGuiCol_ChildBg].w = 0.0f;
+    ImGui::GetStyle() = fresh;
+
+    g_dpi_scale = dpi_scale;
+    OW_LOGF("Fonts rebuilt: DPI %u (%.2fx), UI scale %.2fx, %.1fpx, %s%s%s, FreeType LightHinting (grayscale)",
+            (unsigned)g_window_dpi, (double)dpi_scale, (double)ui_scale, (double)font_px,
+            primary_name ? primary_name : "none",
+            (cjk_name != NULL && primary_name != cjk_name) ? " + " : "",
+            (cjk_name != NULL && primary_name != cjk_name) ? cjk_name : "");
+}
+
+static bool overlay_handle_font_rebuilds(void) {
+    bool rebuilt = false;
+#ifdef OVERLAY_STANDALONE_TEST
+    /* Test harness only: exercise the same runtime atlas/style rebuild used
+     * by DPI changes and the scale slider, optionally at a new user scale. */
+    static uint64_t test_start_ms = 0;
+    static bool test_rebuild_done = false;
+    if (!test_rebuild_done) {
+        if (test_start_ms == 0) test_start_ms = monotonic_now_ms();
+        char delay_text[32];
+        DWORD n = GetEnvironmentVariableA("OVERLAY_TEST_REBUILD_MS", delay_text, sizeof(delay_text));
+        if (n > 0 && n < sizeof(delay_text)) {
+            int delay_ms = atoi(delay_text);
+            if (delay_ms > 0 && monotonic_now_ms() - test_start_ms >= (uint64_t)delay_ms) {
+                char scale_text[32];
+                if (GetEnvironmentVariableA("OVERLAY_TEST_SCALE", scale_text, sizeof(scale_text)) > 0) {
+                    float new_scale = (float)atof(scale_text);
+                    if (new_scale >= 1.0f && new_scale <= 4.0f) g_config.window_scale = new_scale;
+                }
+                g_font_rebuild_pending = true;
+                test_rebuild_done = true;
+            }
+        }
+    }
+#endif
+    if (g_dpi_change_pending) {
+        g_dpi_change_pending = false;
+        HWND hwnd = g_window ? glfwGetWin32Window(g_window) : NULL;
+        if (hwnd != NULL) {
+            UINT dpi = GetDpiForWindow(hwnd);
+            if (dpi >= 48 && dpi <= 768) g_window_dpi = dpi;
+        }
+        g_font_rebuild_pending = true;
+    }
+    if (g_font_rebuild_pending) {
+        g_font_rebuild_pending = false;
+        overlay_rebuild_fonts_and_style();
+        rebuilt = true;
+    }
+    return rebuilt;
 }
 
 /* ========================================================================
@@ -456,62 +674,31 @@ static bool replace_registered_hotkey(int slot, int vk, int mods) {
 }
 
 /* ========================================================================
- * Auto-detect monitor refresh rate (30-350 Hz, clamped)
- * Returns the detected rate, or 0 on failure.
- * ======================================================================== */
-static int detect_monitor_refresh_rate(void) {
-    if (g_window == NULL) return 0;
-
-    /* Find which monitor the window centre falls on */
-    int wx, wy, ww, wh;
-    glfwGetWindowPos(g_window, &wx, &wy);
-    glfwGetWindowSize(g_window, &ww, &wh);
-    int cx = wx + ww / 2;
-    int cy = wy + wh / 2;
-
-    int count;
-    GLFWmonitor** monitors = glfwGetMonitors(&count);
-    for (int i = 0; i < count; i++) {
-        int mx, my, mw, mh;
-        glfwGetMonitorWorkarea(monitors[i], &mx, &my, &mw, &mh);
-        if (cx >= mx && cx < mx + mw && cy >= my && cy < my + mh) {
-            const GLFWvidmode* mode = glfwGetVideoMode(monitors[i]);
-            if (mode != NULL && mode->refreshRate > 0) {
-                int rate = (int)(mode->refreshRate + 0.5f);
-                if (rate < 30)  return 30;
-                if (rate > 350) return 350;
-                return rate;
-            }
-            break;
-        }
-    }
-    /* Fallback: try the primary monitor */
-    if (count > 0) {
-        const GLFWvidmode* mode = glfwGetVideoMode(monitors[0]);
-        if (mode != NULL && mode->refreshRate > 0) {
-            int rate = (int)(mode->refreshRate + 0.5f);
-            if (rate < 30)  return 30;
-            if (rate > 350) return 350;
-            return rate;
-        }
-    }
-    return 0;
-}
-
-/* Apply auto-detected refresh to clickable + settings FPS (if enabled). */
-static void overlay_apply_auto_refresh(void) {
-    if (!g_config.auto_detect_refresh) return;
-    int rate = detect_monitor_refresh_rate();
-    if (rate > 0) {
-        g_config.fps_clickable    = rate;
-        g_config.fps_settings_open = rate;
-        OW_LOGF("Auto-detected monitor refresh rate: %d Hz", rate);
-    }
-}
-
-/* ========================================================================
  * Configuration defaults
  * ======================================================================== */
+static const float k_overlay_default_state_colors[OVERLAY_STATE_COLOR_COUNT][3] = {
+    { 0.70f, 0.70f, 0.70f }, /* Idle */
+    { 0.20f, 1.00f, 0.30f }, /* Talking */
+    { 1.00f, 0.90f, 0.20f }, /* Whisper */
+    { 1.00f, 0.25f, 0.25f }, /* Shout */
+    { 0.45f, 0.72f, 1.00f }  /* Muted while transmitting */
+};
+
+/* One persisted RGB triple per Mumble talking state, in state order. */
+static const char *const k_overlay_color_keys[OVERLAY_STATE_COLOR_COUNT] = {
+    "idle", "talking", "whisper", "shout", "muted"
+};
+
+static void overlay_trim_title(char *title) {
+    char *start = title;
+    while (*start == ' ' || *start == '\t') start++;
+    if (start != title) memmove(title, start, strlen(start) + 1);
+    size_t len = strlen(title);
+    while (len > 0 && (title[len - 1] == ' ' || title[len - 1] == '\t')) {
+        title[--len] = '\0';
+    }
+}
+
 overlay_config_t overlay_config_default(void) {
     overlay_config_t cfg;
     cfg.window_x          = 100;
@@ -524,6 +711,7 @@ overlay_config_t overlay_config_default(void) {
     cfg.mouse_passthrough = false;
     cfg.always_on_top     = true;
     cfg.max_visible_speakers = 8;
+    cfg.fixed_speaker_order  = false;
     cfg.dangerous_alpha_allowed = false;
     cfg.show_all_users       = true;   /* always show all known users */
     cfg.show_recent_speakers = false;  /* off by default */
@@ -531,12 +719,9 @@ overlay_config_t overlay_config_default(void) {
     cfg.idle_timeout_seconds = 5;
     cfg.show_current_channel_only = false;
     cfg.mumble_logging_enabled = true;
-    cfg.debug_show_fps = false;
-    cfg.vsync_enabled    = false;
-    cfg.fps_passthrough  = 15;
-    cfg.fps_clickable    = 60;
-    cfg.fps_settings_open = 60;
-    cfg.auto_detect_refresh = true;
+    cfg.language = OVERLAY_LANGUAGE_AUTO;
+    cfg.custom_title[0] = '\0';
+    memcpy(cfg.state_colors, k_overlay_default_state_colors, sizeof(cfg.state_colors));
     cfg.hotkey_toggle_vk   = 'P';
     cfg.hotkey_toggle_mods = MOD_CONTROL | MOD_SHIFT;
     cfg.hotkey_show_vk     = 'H';
@@ -593,18 +778,27 @@ static void overlay_config_save(void) {
     fprintf(f, "mouse_passthrough=%d\n", g_config.mouse_passthrough ? 1 : 0);
     fprintf(f, "always_on_top=%d\n",   g_config.always_on_top ? 1 : 0);
     fprintf(f, "max_visible_speakers=%d\n", g_config.max_visible_speakers);
+    fprintf(f, "fixed_speaker_order=%d\n", g_config.fixed_speaker_order ? 1 : 0);
     fprintf(f, "show_all_users=%d\n",  g_config.show_all_users ? 1 : 0);
     fprintf(f, "show_recent_speakers=%d\n", g_config.show_recent_speakers ? 1 : 0);
     fprintf(f, "idle_user_alpha=%.3f\n",(double)g_config.idle_user_alpha);
     fprintf(f, "idle_timeout_seconds=%d\n", g_config.idle_timeout_seconds);
     fprintf(f, "show_current_channel_only=%d\n", g_config.show_current_channel_only ? 1 : 0);
     fprintf(f, "mumble_logging_enabled=%d\n", g_config.mumble_logging_enabled ? 1 : 0);
-    fprintf(f, "debug_show_fps=%d\n", g_config.debug_show_fps ? 1 : 0);
-    fprintf(f, "vsync_enabled=%d\n", g_config.vsync_enabled ? 1 : 0);
-    fprintf(f, "fps_passthrough=%d\n", g_config.fps_passthrough);
-    fprintf(f, "fps_clickable=%d\n", g_config.fps_clickable);
-    fprintf(f, "fps_settings_open=%d\n", g_config.fps_settings_open);
-    fprintf(f, "auto_detect_refresh=%d\n", g_config.auto_detect_refresh ? 1 : 0);
+    fprintf(f, "language=%d\n", g_config.language);
+    {
+        char saved_title[OVERLAY_TITLE_MAX_BYTES];
+        memcpy(saved_title, g_config.custom_title, sizeof(saved_title));
+        saved_title[sizeof(saved_title) - 1] = '\0';
+        overlay_trim_title(saved_title);
+        fprintf(f, "title=%s\n", saved_title);
+    }
+    for (int state = 0; state < OVERLAY_STATE_COLOR_COUNT; state++) {
+        fprintf(f, "state_color_%s=%.6f,%.6f,%.6f\n", k_overlay_color_keys[state],
+                (double)g_config.state_colors[state][0],
+                (double)g_config.state_colors[state][1],
+                (double)g_config.state_colors[state][2]);
+    }
     fprintf(f, "hotkey_toggle_vk=%d\n",   g_config.hotkey_toggle_vk);
     fprintf(f, "hotkey_toggle_mods=%d\n",  g_config.hotkey_toggle_mods);
     fprintf(f, "hotkey_show_vk=%d\n",     g_config.hotkey_show_vk);
@@ -612,15 +806,9 @@ static void overlay_config_save(void) {
     fclose(f);
 }
 
-/* Set to true by overlay_config_load when legacy config keys are detected.
- * Used to force VSync off on upgrade (old configs often had it enabled, which
- * causes high CPU usage from GPU driver busy-wait). */
-static bool g_config_is_legacy = false;
-
 static void overlay_config_load(overlay_config_t *cfg) {
     /* Start from defaults, then override from file if it exists */
     *cfg = overlay_config_default();
-    g_config_is_legacy = false;
 
     const char *cfg_path = overlay_config_path();
     if (!cfg_path) {
@@ -653,6 +841,11 @@ static void overlay_config_load(overlay_config_t *cfg) {
         else if (sscanf(line, "mouse_passthrough=%d", &ival) == 1) cfg->mouse_passthrough = (ival != 0);
         else if (sscanf(line, "always_on_top=%d", &ival) == 1)   cfg->always_on_top = (ival != 0);
         else if (sscanf(line, "max_visible_speakers=%d", &ival) == 1) cfg->max_visible_speakers = ival;
+        else if (sscanf(line, "fixed_speaker_order=%d", &ival) == 1) cfg->fixed_speaker_order = (ival != 0);
+        else if (sscanf(line, "fifo_speaking_order=%d", &ival) == 1) {
+            /* Older configs: the checked FIFO option becomes fixed order. */
+            cfg->fixed_speaker_order = (ival != 0);
+        }
         else if (sscanf(line, "show_all_users=%d", &ival) == 1)      cfg->show_all_users = (ival != 0);
         else if (sscanf(line, "show_idle_users=%d", &ival) == 1) {
             /* backward compat: old config key maps to show_all_users */
@@ -664,28 +857,32 @@ static void overlay_config_load(overlay_config_t *cfg) {
         else if (sscanf(line, "show_current_channel_only=%d", &ival) == 1) cfg->show_current_channel_only = (ival != 0);
         else if (sscanf(line, "dangerous_alpha_allowed=%d", &ival) == 1) cfg->dangerous_alpha_allowed = (ival != 0);
         else if (sscanf(line, "mumble_logging_enabled=%d", &ival) == 1) cfg->mumble_logging_enabled = (ival != 0);
-        else if (sscanf(line, "debug_show_fps=%d", &ival) == 1) cfg->debug_show_fps = (ival != 0);
-        else if (sscanf(line, "custom_fps_enabled=%d", &ival) == 1) {
-            /* backward compat: old flag → modern split config.
-             * VSync is forced off on legacy upgrade regardless of old setting
-             * — GPU driver busy-wait at high refresh rates makes it undesirable
-             * for an overlay. The user can re-enable it in settings if desired. */
-            g_config_is_legacy = true;
-            cfg->fps_passthrough  = 15;
-            cfg->fps_clickable    = 60;
-            cfg->fps_settings_open = 60;
-            /* vsync stays at default (false) */
+        else if (sscanf(line, "language=%d", &ival) == 1) {
+            if (ival == OVERLAY_LANGUAGE_AUTO || ival == OVERLAY_LANGUAGE_ZH || ival == OVERLAY_LANGUAGE_EN)
+                cfg->language = ival;
         }
-        else if (sscanf(line, "custom_fps_value=%d", &ival) == 1) {
-            /* backward compat: apply old single-value setting to modern split config */
-            cfg->fps_clickable    = ival;
-            cfg->fps_settings_open = ival;
+        else if (strncmp(line, "title=", 6) == 0) {
+            snprintf(cfg->custom_title, sizeof(cfg->custom_title), "%s", line + 6);
+            overlay_trim_title(cfg->custom_title);
         }
-        else if (sscanf(line, "vsync_enabled=%d", &ival) == 1) cfg->vsync_enabled = (ival != 0);
-        else if (sscanf(line, "fps_passthrough=%d", &ival) == 1) cfg->fps_passthrough = ival;
-        else if (sscanf(line, "fps_clickable=%d", &ival) == 1) cfg->fps_clickable = ival;
-        else if (sscanf(line, "fps_settings_open=%d", &ival) == 1) cfg->fps_settings_open = ival;
-        else if (sscanf(line, "auto_detect_refresh=%d", &ival) == 1) cfg->auto_detect_refresh = (ival != 0);
+        else if (strncmp(line, "state_color_", 12) == 0) {
+            for (int state = 0; state < OVERLAY_STATE_COLOR_COUNT; state++) {
+                char prefix[48];
+                snprintf(prefix, sizeof(prefix), "state_color_%s=", k_overlay_color_keys[state]);
+                size_t prefix_len = strlen(prefix);
+                if (strncmp(line, prefix, prefix_len) != 0) continue;
+                float r, g, b;
+                if (sscanf(line + prefix_len, "%f,%f,%f", &r, &g, &b) == 3
+                    && isfinite(r) && isfinite(g) && isfinite(b)
+                    && r >= 0.0f && r <= 1.0f && g >= 0.0f && g <= 1.0f
+                    && b >= 0.0f && b <= 1.0f) {
+                    cfg->state_colors[state][0] = r;
+                    cfg->state_colors[state][1] = g;
+                    cfg->state_colors[state][2] = b;
+                }
+                break;
+            }
+        }
         else if (sscanf(line, "hotkey_toggle_vk=%d", &ival) == 1)   cfg->hotkey_toggle_vk = ival;
         else if (sscanf(line, "hotkey_toggle_mods=%d", &ival) == 1)  cfg->hotkey_toggle_mods = ival;
         else if (sscanf(line, "hotkey_show_vk=%d", &ival) == 1)     cfg->hotkey_show_vk = ival;
@@ -694,6 +891,8 @@ static void overlay_config_load(overlay_config_t *cfg) {
          * supported — silently ignore if present in old configs */
     }
     fclose(f);
+    cfg->custom_title[sizeof(cfg->custom_title) - 1] = '\0';
+    overlay_trim_title(cfg->custom_title);
 }
 
 /* ========================================================================
@@ -731,22 +930,18 @@ int overlay_window_init(const overlay_config_t *cfg) {
         g_config.always_on_top     = cfg->always_on_top;
         if (cfg->max_visible_speakers > 0)
             g_config.max_visible_speakers = cfg->max_visible_speakers;
+        g_config.fixed_speaker_order = cfg->fixed_speaker_order;
         g_config.dangerous_alpha_allowed = cfg->dangerous_alpha_allowed;
         g_config.idle_timeout_seconds = cfg->idle_timeout_seconds;
         g_config.mumble_logging_enabled = cfg->mumble_logging_enabled;
-        g_config.vsync_enabled      = cfg->vsync_enabled;
-        g_config.fps_passthrough    = cfg->fps_passthrough;
-        g_config.fps_clickable      = cfg->fps_clickable;
-        g_config.fps_settings_open  = cfg->fps_settings_open;
-        g_config.auto_detect_refresh = cfg->auto_detect_refresh;
-
-        /* Legacy config upgrade: force VSync off. Old configs often had it
-         * enabled, which causes high CPU usage from GPU driver busy-wait.
-         * The first frame will pop up settings with a notice. */
-        if (g_config_is_legacy) {
-            g_config.vsync_enabled = false;
-            g_vsync_legacy_warning = true;
+        if (cfg->language == OVERLAY_LANGUAGE_AUTO || cfg->language == OVERLAY_LANGUAGE_ZH
+            || cfg->language == OVERLAY_LANGUAGE_EN) {
+            g_config.language = cfg->language;
         }
+        memcpy(g_config.custom_title, cfg->custom_title, sizeof(g_config.custom_title));
+        g_config.custom_title[sizeof(g_config.custom_title) - 1] = '\0';
+        overlay_trim_title(g_config.custom_title);
+        memcpy(g_config.state_colors, cfg->state_colors, sizeof(g_config.state_colors));
 
         if (cfg->hotkey_toggle_vk != 0 || cfg->hotkey_toggle_mods != 0) {
             g_config.hotkey_toggle_vk   = cfg->hotkey_toggle_vk;
@@ -757,7 +952,17 @@ int overlay_window_init(const overlay_config_t *cfg) {
             g_config.hotkey_show_mods   = cfg->hotkey_show_mods;
         }
     }
-    detect_system_language();
+    detect_system_language(g_config.language);
+
+    /* Auto-reset wake-up event used by the event-driven render loop. */
+    if (g_redraw_event == NULL) {
+        g_redraw_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (g_redraw_event == NULL) {
+            OW_LOG("Failed to create redraw event; callback wake-ups unavailable");
+        } else if (InterlockedExchange(&g_redraw_pending, 0) != 0) {
+            SetEvent(g_redraw_event);
+        }
+    }
 
     /* --- GLFW --- */
     glfwSetErrorCallback(glfw_error_callback);
@@ -788,38 +993,20 @@ int overlay_window_init(const overlay_config_t *cfg) {
 
     {
         HWND hwnd = glfwGetWin32Window(g_window);
-        if (hwnd != NULL && g_prev_wndproc == NULL) {
-            g_prev_wndproc = (WNDPROC)SetWindowLongPtr(hwnd, GWLP_WNDPROC, (LONG_PTR)overlay_window_proc);
+        if (hwnd != NULL) {
+            UINT dpi = GetDpiForWindow(hwnd);
+            if (dpi >= 48 && dpi <= 768) g_window_dpi = dpi;
+            if (g_prev_wndproc == NULL) {
+                g_prev_wndproc = (WNDPROC)SetWindowLongPtr(hwnd, GWLP_WNDPROC, (LONG_PTR)overlay_window_proc);
+            }
         }
     }
+    g_dpi_change_pending = false;
+    g_font_rebuild_pending = false;
+    g_freetype_loader_set = false;
 
     glfwMakeContextCurrent(g_window);
-    if (g_config.vsync_enabled) {
-        glfwSwapInterval(1);
-        g_frame_target_interval = 0.0;
-    } else {
-        glfwSwapInterval(0);
-        g_frame_target_interval = 1.0 / (double)g_config.fps_passthrough;
-    }
-
-    /* Auto-detect monitor refresh rate on first start (before applying config). */
-    overlay_apply_auto_refresh();
-
-    /* Create high-resolution waitable timer (Win10 1803+, no global side effects). */
-    g_frame_timer = CreateWaitableTimerExW(NULL, NULL,
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-        TIMER_ALL_ACCESS);
-    /* Fallback to regular waitable timer on older Windows (< 1803).
-     * Regular waitable timers use the system default resolution (~15.6 ms),
-     * so we need timeBeginPeriod(1) for acceptable frame pacing. */
-    if (g_frame_timer == NULL) {
-        g_frame_timer = CreateWaitableTimer(NULL, TRUE, NULL);
-        if (g_frame_timer != NULL) {
-            timeBeginPeriod(1);
-            g_using_time_period = true;
-            atexit(cleanup_time_period);  /* ensure timeEndPeriod even on abnormal exit */
-        }
-    }
+    glfwSwapInterval(0);
 
     /* --- Dear ImGui --- */
     IMGUI_CHECKVERSION();
@@ -830,15 +1017,9 @@ int overlay_window_init(const overlay_config_t *cfg) {
     /* Enable viewports so the settings panel can be a true separate OS window */
     io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
 
-    /* Load CJK font */
-    load_cjk_font();
-
-    ImGuiStyle& style = ImGui::GetStyle();
-    ImGui::StyleColorsDark();
-    style.Alpha = 1.0f;
-    style.Colors[ImGuiCol_WindowBg].w = clamp01f(g_config.alpha);
-    style.Colors[ImGuiCol_ChildBg].w = 0.0f;
-    io.FontGlobalScale = g_config.window_scale;
+    /* Load the system fonts through FreeType and derive style metrics from
+     * the window's actual DPI and the user's scale setting. */
+    overlay_rebuild_fonts_and_style();
 
     /* --- Backend init --- */
     if (!ImGui_ImplGlfw_InitForOpenGL(g_window, true)) {
@@ -885,12 +1066,15 @@ int overlay_window_init(const overlay_config_t *cfg) {
     apply_config_to_window();
 
     g_first_frame = true;
+    display_order_reset(&g_display_order);
+    g_order_fixed_mode = g_config.fixed_speaker_order;
+    g_order_visible_capacity = g_config.max_visible_speakers;
+    inspect_hold_reset(&g_inspect_hold);
 
     /* Initialise optimisation cache to match the freshly loaded config. */
     g_last_topmost   = g_config.always_on_top;
-
-    /* Init profiling timer frequency */
-    QueryPerformanceFrequency(&g_prof_freq);
+    g_ui_followup_frames = 0;
+    g_ui_settings_was_open = false;
 
     /* Show the window only after the initial native state has been applied. */
     if (!g_window_hidden) {
@@ -931,6 +1115,41 @@ static ImVec4 with_text_alpha(ImVec4 color) {
     return color;
 }
 
+#ifdef OVERLAY_STANDALONE_TEST
+/* Expose real item rectangles to desktop UI scripts when explicitly enabled. */
+static void overlay_test_trace_ui_item(const char *name, bool active) {
+    static int trace_enabled = -1;
+    if (trace_enabled < 0) {
+        char value[8];
+        trace_enabled = GetEnvironmentVariableA("OVERLAY_TEST_UI_TRACE", value, sizeof(value)) > 0 ? 1 : 0;
+    }
+    if (!trace_enabled) return;
+    ImVec2 mn = ImGui::GetItemRectMin();
+    ImVec2 mx = ImGui::GetItemRectMax();
+    printf("[ui] name=%s min=%.1f,%.1f max=%.1f,%.1f active=%d\n", name, mn.x, mn.y, mx.x, mx.y, active ? 1 : 0);
+    fflush(stdout);
+}
+#define OVERLAY_TRACE_UI_ITEM(name, active) overlay_test_trace_ui_item((name), (active))
+#else
+#define OVERLAY_TRACE_UI_ITEM(name, active) ((void)0)
+#endif
+
+/* The main overlay can have no visible backing panel. Draw a 1 px down-right
+ * dark shadow behind its text instead of relying on an opaque background or
+ * LCD subpixel rendering (which is deliberately not used on transparency). */
+static void overlay_text_with_shadow(ImVec4 color, const char *text) {
+    if (text == NULL) return;
+    ImDrawList *draw_list = ImGui::GetWindowDrawList();
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    float shadow_alpha = clamp01f(color.w) * 0.8f;
+    if (shadow_alpha > 0.0f) {
+        draw_list->AddText(ImVec2(pos.x + 1.0f, pos.y + 1.0f),
+                           ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, shadow_alpha)),
+                           text);
+    }
+    ImGui::TextColored(color, "%s", text);
+}
+
 /* ========================================================================
  * Subclass window proc to enforce passthrough and toolwindow styles
  * ======================================================================== */
@@ -964,10 +1183,11 @@ static LRESULT CALLBACK overlay_window_proc(HWND hwnd, UINT msg, WPARAM wParam, 
         }
     }
 
-    /* Display mode changed (resolution / refresh rate / monitor plugged).
-     * Set flag to re-detect on next frame — cheap, low-frequency event. */
-    if (msg == WM_DISPLAYCHANGE) {
-        g_display_changed = true;
+    /* GLFW's Win32 backend applies the suggested rectangle for WM_DPICHANGED
+     * and updates its content-scale state. Mark the font/style rebuild here,
+     * then let the original window procedure perform the resize. */
+    if (msg == WM_DPICHANGED) {
+        g_dpi_change_pending = true;
     }
 
     if (msg == WM_NCHITTEST && g_config.mouse_passthrough) {
@@ -992,23 +1212,12 @@ static void apply_config_to_window(void) {
         g_config.mouse_passthrough = false;
     }
 
+    /* While the detached Settings window is open, temporarily demote the main
+     * overlay from topmost. The normal Settings window can then sit above the
+     * list and receive mouse input without fighting another topmost window. */
+    bool overlay_topmost = g_config.always_on_top && !g_settings_open;
     glfwSetWindowAttrib(g_window, GLFW_FLOATING,
-        g_config.always_on_top ? GLFW_TRUE : GLFW_FALSE);
-
-    /* Apply vsync / framerate limiter.
-     * Vsync is off by default (NVIDIA/AMD drivers busy-wait on vsync, burning CPU).
-     * Framerate is controlled via a high-resolution waitable timer per-frame. */
-    if (g_config.vsync_enabled) {
-        glfwSwapInterval(1);
-        g_frame_target_interval = 0.0;
-    } else {
-        glfwSwapInterval(0);
-        /* Start with passthrough FPS — real FPS is recalculated each frame by priority rules. */
-        int fps = g_config.fps_passthrough;
-        if (fps < 1) fps = 15;
-        if (fps > 400) fps = 400;
-        g_frame_target_interval = 1.0 / (double)fps;
-    }
+        overlay_topmost ? GLFW_TRUE : GLFW_FALSE);
 
     /* Let GLFW track the native mouse-passthrough state (GLFW 3.3.2+) */
 #if defined(GLFW_MOUSE_PASSTHROUGH)
@@ -1043,9 +1252,146 @@ static void apply_config_to_window(void) {
          */
 
         SetWindowPos(hwnd,
-            g_config.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
+            overlay_topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
             0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+/* ========================================================================
+ * Detached Settings window placement and Z-order
+ *
+ * ImGui's default viewport placement puts a newly detached window at
+ * main_pos + (60, 60), directly under the topmost overlay. Put it beside the
+ * overlay inside the monitor work area instead. While Settings is open, the
+ * main overlay is temporarily demoted from topmost and the normal Settings
+ * window is kept above it. When Settings closes, the configured topmost state
+ * is restored. This keeps the list from covering the controls without relying
+ * on a second topmost viewport (which interfered with hover/click tracking).
+ * ======================================================================== */
+/* True when `window` is higher than `reference` in the current Z-order. */
+static bool overlay_window_is_above(HWND window, HWND reference) {
+    for (HWND h = GetWindow(window, GW_HWNDPREV); h != NULL; h = GetWindow(h, GW_HWNDPREV)) {
+        if (h == reference) return false; /* reference is above window */
+    }
+    return true;
+}
+
+static HWND overlay_find_settings_hwnd(HWND main_hwnd) {
+    if (!g_settings_open) return NULL;
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    for (int i = 0; i < pio.Viewports.Size; i++) {
+        ImGuiViewport* vp = pio.Viewports[i];
+        if (vp->PlatformHandle == NULL) continue;
+        HWND hwnd = glfwGetWin32Window((GLFWwindow*)vp->PlatformHandle);
+        if (hwnd != NULL && hwnd != main_hwnd) return hwnd;
+    }
+    return NULL;
+}
+
+static void overlay_update_settings_window(void) {
+    if (g_window == NULL) return;
+    HWND main_hwnd = glfwGetWin32Window(g_window);
+    HWND settings_hwnd = overlay_find_settings_hwnd(main_hwnd);
+    if (settings_hwnd == NULL) {
+        bool was_open = (g_settings_hwnd_placed != NULL);
+        g_settings_hwnd_placed = NULL;
+        g_settings_hwnd_pending = NULL;
+        g_settings_pending_frames = 0;
+        if (was_open && g_config.always_on_top) {
+            /* Settings closed: restore the main overlay's configured topmost. */
+            glfwSetWindowAttrib(g_window, GLFW_FLOATING, GLFW_TRUE);
+            SetWindowPos(main_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        return;
+    }
+
+    /* Let ImGui/GLFW finish installing the new viewport's input callbacks and
+     * settle its first layout before changing its native Z-order or position. */
+    if (settings_hwnd != g_settings_hwnd_placed) {
+        if (settings_hwnd != g_settings_hwnd_pending) {
+            g_settings_hwnd_pending = settings_hwnd;
+            g_settings_pending_frames = 0;
+        }
+        if (++g_settings_pending_frames < 6) return;
+    }
+
+    if (g_settings_hwnd_placed == NULL && g_config.always_on_top) {
+        /* Demote the list before raising the normal Settings window. */
+        glfwSetWindowAttrib(g_window, GLFW_FLOATING, GLFW_FALSE);
+        SetWindowPos(main_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    RECT main_rect = {0}, settings_rect = {0};
+    GetWindowRect(main_hwnd, &main_rect);
+    GetWindowRect(settings_hwnd, &settings_rect);
+    int sw = settings_rect.right - settings_rect.left;
+    int sh = settings_rect.bottom - settings_rect.top;
+
+    /* Follow ImGui's AlwaysAutoResize growth (and main-window movement) only
+     * while the user has not dragged the Settings window somewhere else. */
+    bool newly_created = (settings_hwnd != g_settings_hwnd_placed);
+    bool still_at_our_position = !newly_created
+        && settings_rect.left == g_settings_placed_x
+        && settings_rect.top == g_settings_placed_y;
+    if (newly_created || still_at_our_position) {
+        MONITORINFO mi;
+        mi.cbSize = sizeof(mi);
+        HMONITOR monitor = MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!GetMonitorInfoW(monitor, &mi)) {
+            mi.rcWork.left = 0;
+            mi.rcWork.top = 0;
+            mi.rcWork.right = GetSystemMetrics(SM_CXSCREEN);
+            mi.rcWork.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+        const RECT& work = mi.rcWork;
+        int gap = (int)(8.0f * g_dpi_scale + 0.5f);
+        if (gap < 8) gap = 8;
+
+        /* Preferred order: right of the list, left of it, below it, above it. */
+        int x = main_rect.right + gap;
+        int y = main_rect.top;
+        if (x + sw > work.right) {
+            int left_x = main_rect.left - gap - sw;
+            if (left_x >= work.left) {
+                x = left_x;
+            } else {
+                int below_y = main_rect.bottom + gap;
+                int above_y = main_rect.top - gap - sh;
+                if (below_y + sh <= work.bottom) {
+                    y = below_y;
+                    x = main_rect.left;
+                } else if (above_y >= work.top) {
+                    y = above_y;
+                    x = main_rect.left;
+                } else {
+                    x = work.right - sw;
+                }
+            }
+        }
+        if (y + sh > work.bottom) y = work.bottom - sh;
+        if (y < work.top) y = work.top;
+        if (x + sw > work.right) x = work.right - sw;
+        if (x < work.left) x = work.left;
+
+        if (newly_created || x != settings_rect.left || y != settings_rect.top) {
+            SetWindowPos(settings_hwnd, HWND_TOP,
+                         x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        g_settings_hwnd_placed = settings_hwnd;
+        g_settings_placed_x = x;
+        g_settings_placed_y = y;
+    }
+
+    /* Both windows are normal while Settings is open. If clicking the list
+     * raised it above Settings, bring Settings back to the front. Do not
+     * re-issue SetWindowPos when it is already above: redundant Z-order changes
+     * can interfere with hover and click tracking in the detached viewport. */
+    if (!overlay_window_is_above(settings_hwnd, main_hwnd)) {
+        SetWindowPos(settings_hwnd, HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -1058,6 +1404,82 @@ const overlay_config_t* overlay_window_get_config_ptr(void) {
 }
 
 /* ========================================================================
+ * Event-driven wait helpers
+ * ======================================================================== */
+static void overlay_request_ui_frames(uint32_t frames) {
+    if (frames > g_ui_followup_frames) g_ui_followup_frames = frames;
+}
+
+/* ImGui trickles rapid input across frames. Continue immediately while its
+ * input queue still holds events so no click, key or wheel step waits for the
+ * next OS message. */
+static bool overlay_has_pending_input_events(void) {
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    return ctx != NULL && ctx->InputEventsQueue.Size > 0;
+}
+
+/* Temporary numeric entry in a slider uses ImGui's text input. Its blinking
+ * cursor is the only continuous visual timer; wake just after each phase. */
+static uint64_t overlay_text_cursor_deadline_ms(void) {
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    if (ctx == NULL || !ctx->IO.ConfigInputTextCursorBlink) return 0;
+    if (!ctx->PlatformImeData.WantTextInput) return 0;
+
+    double cursor = (double)ctx->InputTextState.CursorAnim;
+    double remaining;
+    if (cursor <= 0.0) {
+        remaining = 0.8 - cursor;
+    } else {
+        double phase = fmod(cursor, 1.2);
+        remaining = phase <= 0.8 ? 0.8 - phase : 1.2 - phase;
+    }
+    if (remaining < 0.0) remaining = 0.0;
+    uint64_t delay_ms = (uint64_t)(remaining * 1000.0) + 2;
+    return monotonic_now_ms() + delay_ms;
+}
+
+static DWORD overlay_next_wake_timeout_ms(uint64_t poll_deadline_ms, uint64_t order_deadline_ms,
+                                          uint64_t ui_deadline_ms) {
+    uint64_t now_ms = monotonic_now_ms();
+    uint64_t earliest = 0;
+
+    auto consider = [&](uint64_t deadline_ms) {
+        if (deadline_ms == 0) return;
+        if (earliest == 0 || deadline_ms < earliest) earliest = deadline_ms;
+    };
+    consider(poll_deadline_ms);   /* next recent-speaker idle expiry */
+    consider(order_deadline_ms);  /* outside speaker debounce or inspection-hold release */
+    consider(ui_deadline_ms);     /* text cursor blink */
+
+    DWORD timeout_ms = INFINITE;
+    if (earliest != 0) {
+        if (earliest <= now_ms) {
+            /* The boundary was reached while rendering. Wait one millisecond
+             * rather than spinning in the same clock tick. */
+            timeout_ms = 1;
+        } else {
+            uint64_t remaining = earliest - now_ms;
+            timeout_ms = remaining >= (uint64_t)INFINITE ? INFINITE : (DWORD)remaining;
+        }
+    }
+    return timeout_ms;
+}
+
+static void overlay_wait_for_work(uint32_t timeout_ms) {
+    if (g_redraw_event != NULL) {
+        /* Returns for either our Mumble-callback event or any queued window,
+         * input, hotkey or display message. The next loop iteration calls
+         * glfwPollEvents() to dispatch them. Auto-reset clears the event. */
+        MsgWaitForMultipleObjects(1, &g_redraw_event, FALSE, (DWORD)timeout_ms, QS_ALLINPUT);
+    } else {
+        /* Degraded fallback if event creation failed: messages still wake us,
+         * but callback wake-ups are unavailable, so poll at ~60 Hz. */
+        DWORD fallback = (timeout_ms == INFINITE) ? 16 : (DWORD)timeout_ms;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, fallback, QS_ALLINPUT);
+    }
+}
+
+/* ========================================================================
  * Render one frame
  * ======================================================================== */
 bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
@@ -1065,11 +1487,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         return false;
     }
 
-    /* Do not sleep and return early while the window is hidden.
-     * Skipping frames would stop ImGui input and detached settings viewports from being pumped. */
-    PROF_BEGIN();
     glfwPollEvents();
-    PROF_TICK();
+
+    /* DPI changes arrive during glfwPollEvents. Rebuild before NewFrame so the
+     * new atlas and scaled style are used by this very frame. */
+    if (overlay_handle_font_rebuilds()) {
+        overlay_request_ui_frames(2);
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     if (g_config.mouse_passthrough && !io.WantCaptureMouse) {
@@ -1081,14 +1505,6 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
-    PROF_TICK();
-
-    /* ---- Process display change (monitor resolution / refresh rate) ---- */
-    if (g_display_changed) {
-        g_display_changed = false;
-        overlay_apply_auto_refresh();
-        apply_config_to_window();
-    }
 
     /* ---- Recovery safety: never stay click-through or hidden without its key ---- */
     if (g_config.mouse_passthrough && !g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered) {
@@ -1147,15 +1563,92 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
     uint32_t user_ids[OVERLAY_MAX_POLL_USERS];
     char     names[OVERLAY_MAX_POLL_USERS][128];
     int      states[OVERLAY_MAX_POLL_USERS];
-    int user_count = poll ? poll(userdata, user_ids, names, states, OVERLAY_MAX_POLL_USERS) : 0;
+    uint64_t activity_ms[OVERLAY_MAX_POLL_USERS];
+    int      row_source[OVERLAY_MAX_POLL_USERS];
+    uint64_t poll_deadline_ms = 0;
+    int user_count = poll ? poll(userdata, user_ids, names, states, activity_ms,
+                                 OVERLAY_MAX_POLL_USERS, &poll_deadline_ms) : 0;
     if (user_count < 0) user_count = 0;
     if (user_count > OVERLAY_MAX_POLL_USERS) user_count = OVERLAY_MAX_POLL_USERS;
-    PROF_TICK();
 
-    /* The registry already returns rows in display order (active speakers first,
-     * most recently started speech first). Keep that order verbatim. */
-    int display_count = user_count;
+    /* The registry supplies every visible candidate in stable first-seen
+     * order. The roster decides which of them occupy the pinned rows. */
+    bool server_connected = InterlockedCompareExchange(&g_server_connected, 0, 0) != 0;
+    int visible_capacity = g_config.max_visible_speakers;
+    if (visible_capacity < 1) visible_capacity = 1;
+    if (visible_capacity > DISPLAY_ORDER_MAX_VISIBLE) visible_capacity = DISPLAY_ORDER_MAX_VISIBLE;
+    if (g_order_fixed_mode != g_config.fixed_speaker_order
+        || g_order_visible_capacity != visible_capacity) {
+        g_order_fixed_mode = g_config.fixed_speaker_order;
+        g_order_visible_capacity = visible_capacity;
+        display_order_reset(&g_display_order);
+    }
 
+    uint64_t order_now_ms = monotonic_now_ms();
+    uint64_t inspect_deadline_ms = 0;
+
+    /* Mouse passthrough never arms or extends the inspection hold. In normal
+     * clickable mode a click or wheel inside the window starts it; leaving is
+     * confirmed only after the pointer stays outside for the debounce time. */
+    if (g_config.mouse_passthrough || g_window_hidden) {
+        inspect_hold_reset(&g_inspect_hold);
+    } else {
+        bool pointer_inside_main = glfwGetWindowAttrib(g_window, GLFW_HOVERED) == GLFW_TRUE;
+        bool interaction_inside_main = false;
+        if (pointer_inside_main) {
+            const ImGuiIO &frame_io = ImGui::GetIO();
+            interaction_inside_main =
+                ImGui::IsMouseClicked(ImGuiMouseButton_Left)
+                || ImGui::IsMouseClicked(ImGuiMouseButton_Right)
+                || ImGui::IsMouseClicked(ImGuiMouseButton_Middle)
+                || frame_io.MouseWheel != 0.0f
+                || frame_io.MouseWheelH != 0.0f;
+        }
+        inspect_hold_update(&g_inspect_hold, false, pointer_inside_main,
+                            interaction_inside_main, order_now_ms);
+        uint64_t confirmation_ms = 0;
+        if (inspect_hold_next_deadline(&g_inspect_hold, &confirmation_ms)) {
+            inspect_deadline_ms = confirmation_ms;
+        }
+    }
+    bool order_frozen = inspect_hold_active(&g_inspect_hold);
+
+    int display_count = 0;
+    int pinned_display_count = 0;
+    uint64_t order_deadline_ms = 0;
+    if (!server_connected) {
+        display_order_reset(&g_display_order);
+    } else {
+        display_candidate_t candidates[OVERLAY_MAX_POLL_USERS];
+        for (int i = 0; i < user_count; i++) {
+            candidates[i].id = user_ids[i];
+            candidates[i].active = states[i] != 0;
+            candidates[i].activity_ms = activity_ms[i];
+        }
+        display_count = display_order_update(&g_display_order, candidates, user_count,
+                                             visible_capacity, order_now_ms,
+                                             g_config.fixed_speaker_order, order_frozen);
+        uint64_t pending_deadline_ms = 0;
+        if (display_order_next_deadline(&g_display_order, order_frozen, &pending_deadline_ms)) {
+            order_deadline_ms = pending_deadline_ms;
+        }
+        pinned_display_count = g_display_order.visible_count;
+        if (pinned_display_count > display_count) pinned_display_count = display_count;
+        int mapped = 0;
+        for (int di = 0; di < display_count; di++) {
+            int src = -1;
+            for (int si = 0; si < user_count; si++) {
+                if (user_ids[si] == g_display_order.ids[di]) {
+                    src = si;
+                    break;
+                }
+            }
+            if (src >= 0) row_source[mapped++] = src;
+        }
+        display_count = mapped;
+        if (pinned_display_count > display_count) pinned_display_count = display_count;
+    }
+    OVERLAY_TRACE_ORDER(order_now_ms, server_connected, order_frozen, g_inspect_hold.leave_pending, g_config.fixed_speaker_order, pinned_display_count, g_display_order.pending_count, display_count, row_source, user_ids, states);
     /* ---- Auto-show logic ---- */
     if (g_window_hidden && !g_user_hid_window && user_count > 0) {
         if (!g_user_saw_speaking_after_hide) {
@@ -1167,17 +1660,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         g_user_saw_speaking_after_hide = false;
     }
 
-    /* ---- Low-power sleep when window is hidden ---- */
+    /* ---- Suspend with no timeout while the main window is hidden ---- */
     if (g_window_hidden) {
         /* Properly end the ImGui frame (ImGui::NewFrame was called above) */
         ImGui::EndFrame();
-        /*
-         * glfwWaitEventsTimeout processes OS messages (needed for the
-         * low-level keyboard hook on Windows) and sleeps for up to 50 ms.
-         * This drops CPU usage from 100% of vsync to near 0% while hidden,
-         * while still waking promptly for hotkeys (Ctrl+Shift+P/H).
-         */
-        glfwWaitEventsTimeout(0.05);
+        /* Wake on window messages/hotkeys, Mumble callback events, or the stop
+         * signal. No periodic polling is needed while hidden. */
+        overlay_wait_for_work(INFINITE);
         return true;
     }
 
@@ -1191,8 +1680,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                                     | ImGuiWindowFlags_NoBringToFrontOnFocus
                                     | ImGuiWindowFlags_NoSavedSettings
                                     | ImGuiWindowFlags_NoScrollbar
-                                    | ImGuiWindowFlags_NoScrollWithMouse
-                                    | ImGuiWindowFlags_AlwaysAutoResize;
+                                    | ImGuiWindowFlags_NoScrollWithMouse;
 
         if (g_config.mouse_passthrough) {
             main_flags |= ImGuiWindowFlags_NoInputs;
@@ -1202,10 +1690,31 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         ImGui::SetNextWindowPos(main_viewport->Pos);
         ImGui::SetNextWindowViewport(main_viewport->ID);
 
+        /* Size the ImGui card explicitly to the same outer rectangle as the
+         * native window. Relying on auto-fit here left a transparent strip on
+         * the right and bottom that screenshots captured as extra background. */
+        static float main_outer_w = 0.0f;
+        static float main_outer_h = 0.0f;
+        if (g_first_frame || main_outer_w < 1.0f || main_outer_h < 1.0f) {
+            main_outer_w = g_config.window_width > 0 ? (float)g_config.window_width : 320.0f;
+            main_outer_h = g_config.window_height > 0 ? (float)g_config.window_height : 400.0f;
+        }
+        ImGui::SetNextWindowSize(ImVec2(main_outer_w, main_outer_h), ImGuiCond_Always);
+
+        ImGuiStyle& style = ImGui::GetStyle();
+        /* Font size tracks DPI and the committed user scale. Layout constants
+         * below are in base pixels and multiplied by this factor. */
+        const float ui_scale = ImGui::GetFontSize() / OVERLAY_FONT_BASE_SIZE;
+        const float main_pad_x = 13.0f * ui_scale;
+        const float main_pad_y = style.WindowPadding.y;
+        const float scrollbar_w = 4.0f * ui_scale;
+        const float status_gap_min = 26.0f * ui_scale;
+        const float status_scroll_gap = 6.0f * ui_scale;
+
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(main_pad_x, main_pad_y));
 
         float win_alpha = clamp01f(g_config.alpha);
-        ImGuiStyle& style = ImGui::GetStyle();
 
         /*
          * Push style colors with applied alpha every frame unconditionally.
@@ -1219,16 +1728,16 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(style.Colors[ImGuiCol_ButtonHovered].x, style.Colors[ImGuiCol_ButtonHovered].y, style.Colors[ImGuiCol_ButtonHovered].z, style.Colors[ImGuiCol_ButtonHovered].w * win_alpha));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(style.Colors[ImGuiCol_ButtonActive].x, style.Colors[ImGuiCol_ButtonActive].y, style.Colors[ImGuiCol_ButtonActive].z, style.Colors[ImGuiCol_ButtonActive].w * win_alpha));
         ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(style.Colors[ImGuiCol_Separator].x, style.Colors[ImGuiCol_Separator].y, style.Colors[ImGuiCol_Separator].z, style.Colors[ImGuiCol_Separator].w * win_alpha));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(style.Colors[ImGuiCol_ScrollbarBg].x, style.Colors[ImGuiCol_ScrollbarBg].y, style.Colors[ImGuiCol_ScrollbarBg].z, style.Colors[ImGuiCol_ScrollbarBg].w * win_alpha));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(style.Colors[ImGuiCol_ScrollbarGrab].x, style.Colors[ImGuiCol_ScrollbarGrab].y, style.Colors[ImGuiCol_ScrollbarGrab].z, style.Colors[ImGuiCol_ScrollbarGrab].w * win_alpha));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(style.Colors[ImGuiCol_ScrollbarGrabHovered].x, style.Colors[ImGuiCol_ScrollbarGrabHovered].y, style.Colors[ImGuiCol_ScrollbarGrabHovered].z, style.Colors[ImGuiCol_ScrollbarGrabHovered].w * win_alpha));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(style.Colors[ImGuiCol_ScrollbarGrabActive].x, style.Colors[ImGuiCol_ScrollbarGrabActive].y, style.Colors[ImGuiCol_ScrollbarGrabActive].z, style.Colors[ImGuiCol_ScrollbarGrabActive].w * win_alpha));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.78f, 0.84f, 0.94f, 0.38f * win_alpha));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(0.86f, 0.90f, 0.98f, 0.62f * win_alpha));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(0.94f, 0.96f, 1.0f, 0.82f * win_alpha));
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(style.Colors[ImGuiCol_FrameBg].x, style.Colors[ImGuiCol_FrameBg].y, style.Colors[ImGuiCol_FrameBg].z, style.Colors[ImGuiCol_FrameBg].w * win_alpha));
 
         int pushed_colors = PUSHED_STYLE_COUNT;
 
         ImGui::Begin("SpeakingOverlayMain", NULL, main_flags);
-        ImGui::PopStyleVar();
+        ImGui::PopStyleVar(2);
 
         bool is_interactive_hovered = false;
 
@@ -1236,52 +1745,55 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         base_text_col.w = clamp01f(g_config.text_alpha);
         ImGui::PushStyleColor(ImGuiCol_Text, base_text_col); pushed_colors++;
 
-        float max_w = 0.0f;
+        /* Reserve the same status column for every row regardless of its
+         * current state, and centre each label inside that column. State
+         * colours carry the distinction instead of wider copy. */
+        float status_col_w = 0.0f;
+        for (int state = 0; state < OVERLAY_STATE_COLOR_COUNT; state++) {
+            float w = ImGui::CalcTextSize(ui_text_status(state)).x;
+            if (w > status_col_w) status_col_w = w;
+        }
+
+        float content_w = 0.0f;
         for (int i = 0; i < display_count; i++) {
             char text_buf[256];
-            snprintf(text_buf, sizeof(text_buf), "  \xe2\x97\x8f  %s  ", names[i]);
-            float w = ImGui::CalcTextSize(text_buf).x;
-
-            const char *status_text = ui_text_status(states[i]);
-            float st_w = ImGui::CalcTextSize(status_text).x;
-            float row_w = w + st_w + 30.0f; 
-            if (row_w > max_w) max_w = row_w;
+            int src = row_source[i];
+            snprintf(text_buf, sizeof(text_buf), "\xe2\x97\x8f  %s", names[src]);
+            float name_w = ImGui::CalcTextSize(text_buf).x;
+            float row_w = name_w + status_gap_min + status_col_w;
+            if (row_w > content_w) content_w = row_w;
         }
 
-        float top_bar_w = 0.0f;
+        const float btn_w = ImGui::CalcTextSize(ui_text_settings()).x + 12.0f;
+        float close_w = ImGui::CalcTextSize("X").x + 12.0f;
+        const float btn_area = btn_w + 4.0f + close_w;
         if (!g_config.mouse_passthrough) {
-            top_bar_w = ImGui::CalcTextSize(ui_text_title()).x
-                      + ImGui::CalcTextSize(ui_text_settings()).x
-                      + ImGui::CalcTextSize("X").x + 40.0f;
-        }
-        if (max_w < top_bar_w) max_w = top_bar_w;
-        
-        int max_vis = g_config.max_visible_speakers;
-        if (display_count > max_vis) {
-            max_w += ImGui::GetStyle().ScrollbarSize + 10.0f; 
+            /* Keep a clear gap between a custom title and the header buttons. */
+            float header_w = ImGui::CalcTextSize(ui_text_title()).x
+                           + 18.0f * ui_scale + btn_area;
+            if (header_w > content_w) content_w = header_w;
         }
 
-        const float list_text_indent = ImGui::CalcTextSize("  ").x;
-        if (user_count == 0) {
-            float empty_w = ImGui::CalcTextSize(ui_text_nobody()).x + list_text_indent + 20.0f;
-            if (max_w < empty_w) max_w = empty_w;
+        /* Under "More" only rows beneath a non-empty pinned roster are shown.
+         * Pending outside speakers stay out of sight until admitted. */
+        bool render_rows = server_connected && pinned_display_count > 0 && display_count > 0;
+        bool has_overflow = render_rows && display_count > pinned_display_count;
+
+        const char *empty_text = server_connected ? ui_text_nobody() : ui_text_not_connected();
+        if (!render_rows) {
+            float empty_w = ImGui::CalcTextSize(empty_text).x;
+            if (content_w < empty_w) content_w = empty_w;
         }
+        if (content_w < 1.0f) content_w = 1.0f;
 
         if (!g_config.mouse_passthrough) {
-            float title_h = ImGui::GetFrameHeight() + 4.0f;
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
-
-            ImVec2 title_pos = ImGui::GetCursorScreenPos();
-            ImGui::TextColored(with_text_alpha(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), "%s", ui_text_title());
-
-            float btn_w = ImGui::CalcTextSize(ui_text_settings()).x + 12.0f;
-            float close_w = ImGui::CalcTextSize("X").x + 12.0f;
-            float btn_area = btn_w + 4.0f + close_w;
+            overlay_text_with_shadow(with_text_alpha(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), ui_text_title());
 
             ImGui::SameLine(0.0f, -1.0f);
             float cx = ImGui::GetCursorPosX();
-            
-            float right_edge = ImGui::GetCursorStartPos().x + max_w;
+
+            float right_edge = ImGui::GetCursorStartPos().x + content_w;
             float btn_target_x = right_edge - btn_area;
             if (btn_target_x < cx) btn_target_x = cx;
             ImGui::SetCursorPosX(btn_target_x);
@@ -1289,6 +1801,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             if (ImGui::SmallButton(ui_text_settings())) {
                 g_settings_open = !g_settings_open;
             }
+            OVERLAY_TRACE_UI_ITEM("main_settings", g_settings_open);
             if (ImGui::IsItemHovered()) is_interactive_hovered = true;
 
             ImGui::SameLine(0.0f, 2.0f);
@@ -1299,12 +1812,14 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     g_window_hidden = true;
                     glfwHideWindow(g_window);
                     g_drag_active = false;
+                    inspect_hold_reset(&g_inspect_hold);
                 } else {
                     /* Keep the window visible and surface the persistent warning. */
                     g_settings_open = true;
                     OW_LOG("Show-window hotkey unavailable: hide request blocked");
                 }
             }
+            OVERLAY_TRACE_UI_ITEM("main_close", g_window_hidden);
             if (ImGui::IsItemHovered()) {
                 if (g_hotkey_runtime[HOTKEY_SLOT_SHOW].registered) {
                     ImGui::SetTooltip("%s", LOC("隐藏窗口（插件继续运行）", "Hide window (plugin keeps running)"));
@@ -1336,25 +1851,33 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             g_scrolled_by_user = false;
         }
 
-        if (user_count == 0) {
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + list_text_indent);
-            ImGui::TextColored(with_text_alpha(ImVec4(0.45f, 0.45f, 0.45f, 1.0f)), "%s", ui_text_nobody());
+        if (!render_rows) {
+            float empty_w = ImGui::CalcTextSize(empty_text).x;
+            float centered_x = ImGui::GetCursorPosX() + (content_w - empty_w) * 0.5f;
+            if (centered_x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(centered_x);
+            overlay_text_with_shadow(with_text_alpha(ImVec4(0.45f, 0.45f, 0.45f, 1.0f)), empty_text);
         } else {
-            int pinned_count = (display_count < max_vis) ? display_count : max_vis;
+            int pinned_count = pinned_display_count;
             // Add 4px margin to prevent floating-point rounding from forcing a scrollbar unnecessarily
             float child_h = pinned_count * ImGui::GetTextLineHeightWithSpacing() + 4.0f;
-            if (display_count > max_vis) {
+            if (has_overflow) {
                 child_h += 6.0f;
                 child_h += ImGui::GetTextLineHeightWithSpacing();
             }
 
             // Dynamically configure child flags: suppress scrollbar when count fits without scrolling
             ImGuiWindowFlags child_flags = ImGuiWindowFlags_NoSavedSettings;
-            if (display_count <= max_vis) {
+            if (!has_overflow) {
                 child_flags |= ImGuiWindowFlags_NoScrollbar;
             }
 
-            ImGui::BeginChild("SpeakerList", ImVec2(max_w, child_h), ImGuiChildFlags_None, child_flags);
+            /* Thin rounded grab on a fully transparent track. The scrollbar
+             * stays inside the content's right gutter and does not widen or
+             * shift the rest of the card. */
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, scrollbar_w);
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, scrollbar_w * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarPadding, 0.0f);
+            ImGui::BeginChild("SpeakerList", ImVec2(content_w, child_h), ImGuiChildFlags_None, child_flags);
 
             if (should_snap_to_top) {
                 ImGui::SetScrollHereY(0.0f);
@@ -1368,61 +1891,66 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             }
 
             for (int di = 0; di < display_count; di++) {
-                int i = di;
-                bool is_idle = (states[i] == 0);
+                int i = row_source[di];
+                bool is_idle = (states[i] == OVERLAY_STATE_IDLE);
 
                 /* Filter: skip idle users unless show_all_users or show_recent_speakers */
                 if (is_idle && !g_config.show_all_users && !g_config.show_recent_speakers) continue;
 
-                ImVec4 col;
-                switch (states[i]) {
-                    case 1: col = ImVec4(0.2f, 1.0f, 0.3f, 1.0f); break;
-                    case 2: col = ImVec4(1.0f, 0.9f, 0.2f, 1.0f); break;
-                    case 3: col = ImVec4(1.0f, 0.25f, 0.25f, 1.0f); break;
-                    case 4: col = ImVec4(0.65f, 0.7f, 0.8f, 1.0f); break;
-                    default: col = ImVec4(0.7f, 0.7f, 0.7f, 1.0f); break;
-                }
-                const char *status_text = ui_text_status(states[i]);
-
                 if (di == pinned_count) {
                     ImGui::Separator();
-                    ImGui::TextColored(with_text_alpha(ImVec4(0.4f, 0.4f, 0.4f, 1.0f)), "%s", ui_text_more());
+                    float more_w = ImGui::CalcTextSize(ui_text_more()).x;
+                    float more_x = ImGui::GetCursorPosX()
+                                 + (ImGui::GetContentRegionAvail().x - more_w) * 0.5f;
+                    if (more_x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(more_x);
+                    overlay_text_with_shadow(with_text_alpha(ImVec4(0.4f, 0.4f, 0.4f, 1.0f)), ui_text_more());
                 }
 
+                int state = states[i];
+                if (state < 0 || state >= OVERLAY_STATE_COLOR_COUNT) state = OVERLAY_STATE_IDLE;
                 bool is_pinned = (di < pinned_count);
-                ImVec4 name_col = col;
-                if (!is_pinned) name_col.w *= 0.7f;
-                if (is_idle) name_col.w *= g_config.idle_user_alpha;
+                float row_alpha = is_pinned ? 1.0f : 0.7f;
+                if (is_idle) row_alpha *= clamp01f(g_config.idle_user_alpha);
+                /* One configurable colour identifies the state across the
+                 * bullet, name and status label; opacity still follows the
+                 * pinned/overflow and idle fade rules above. */
+                ImVec4 row_col(clamp01f(g_config.state_colors[state][0]),
+                               clamp01f(g_config.state_colors[state][1]),
+                               clamp01f(g_config.state_colors[state][2]),
+                               row_alpha);
+                const char *status_text = ui_text_status(state);
 
-                ImGui::TextColored(with_text_alpha(name_col), "  \xe2\x97\x8f  %s  ", names[i]);
+                char row_text[256];
+                snprintf(row_text, sizeof(row_text), "\xe2\x97\x8f  %s", names[i]);
+                overlay_text_with_shadow(with_text_alpha(row_col), row_text);
 
                 ImGui::SameLine(0.0f, -1.0f);
                 float text_w = ImGui::CalcTextSize(status_text).x;
                 float avail_w = ImGui::GetContentRegionAvail().x;
                 float cur_x = ImGui::GetCursorPosX();
-                float target_x = cur_x + avail_w - text_w;
+                float scroll_gap = has_overflow ? status_scroll_gap : 0.0f;
+                float center_offset = (status_col_w - text_w) * 0.5f;
+                float target_x = cur_x + avail_w - scroll_gap - center_offset - text_w;
                 if (target_x > cur_x) {
                     ImGui::SetCursorPosX(target_x);
                 }
-                ImVec4 st_col = ImVec4(0.5f, 0.5f, 0.5f, is_pinned ? 1.0f : 0.5f);
-                if (is_idle) st_col.w *= g_config.idle_user_alpha;
-                ImGui::TextColored(with_text_alpha(st_col), "%s", status_text);
+                overlay_text_with_shadow(with_text_alpha(row_col), status_text);
             }
             ImGui::EndChild();
+            ImGui::PopStyleVar(3);
 
             // Exclude scrollbar area from drag detection to avoid conflict with scrolling
-            if (display_count > max_vis) {
+            if (has_overflow) {
                 ImVec2 child_min = ImGui::GetItemRectMin();
                 ImVec2 child_max = ImGui::GetItemRectMax();
-                float scrollbar_width = ImGui::GetStyle().ScrollbarSize;
-                ImVec2 scrollbar_min = ImVec2(child_max.x - scrollbar_width, child_min.y);
+                ImVec2 scrollbar_min = ImVec2(child_max.x - scrollbar_w, child_min.y);
                 if (ImGui::IsMouseHoveringRect(scrollbar_min, child_max, false)) {
                     is_interactive_hovered = true;
                 }
             }
         }
 
-        ImGui::Dummy(ImVec2(max_w, 0.0f));
+        ImGui::Dummy(ImVec2(content_w, 0.0f));
 
         // New drag logic: drag anywhere on the main window except over interactive elements
         if (!g_config.mouse_passthrough) {
@@ -1455,10 +1983,17 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
         /* --- Core fix: use GetCursorPosY() for accurate content height, add 2-px tolerance --- */
         if (!g_drag_active) {
-            float target_w_f = max_w + ImGui::GetStyle().WindowPadding.x * 2.0f;
+            float target_w_f = content_w + main_pad_x * 2.0f;
             // Use GetCursorPosY() instead of GetWindowSize() to get the true layout height
-            float target_h_f = ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y;
-            
+            float target_h_f = ImGui::GetCursorPosY() + main_pad_y;
+            if (target_w_f < 150.0f) target_w_f = 150.0f;
+            if (target_h_f < 40.0f)  target_h_f = 40.0f;
+            if (fabs(main_outer_w - target_w_f) > 0.01f || fabs(main_outer_h - target_h_f) > 0.01f) {
+                main_outer_w = target_w_f;
+                main_outer_h = target_h_f;
+                overlay_request_ui_frames(2);
+            }
+
             int target_w = (int)(target_w_f + 0.5f);
             int target_h = (int)(target_h_f + 0.5f);
             
@@ -1469,8 +2004,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             int cur_w, cur_h;
             glfwGetWindowSize(g_window, &cur_w, &cur_h);
             
-            // 2-pixel tolerance to prevent infinite resize loops at the OS level.
-            // This fixes TopMost and OBS capture breaking due to 60 FPS continuous resizing.
+            // 2-pixel tolerance prevents repeated native resizes at the boundary,
+            // keeping TopMost and OBS capture stable.
             if (abs(cur_w - target_w) > 2 || abs(cur_h - target_h) > 2) {
                 glfwSetWindowSize(g_window, target_w, target_h);
                 g_config.window_width = target_w;
@@ -1478,16 +2013,27 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             }
             g_first_frame = false;
 
-            /* Auto-popup settings on first launch if:
-             * - RegisterHotKey failed (conflict), or
-             * - Config was upgraded from a legacy version (VSync forced off).
-             * Only on the very first frame, never during gameplay. */
-            if (g_hotkey_conflict_on_init || g_vsync_legacy_warning) {
-                if (g_vsync_legacy_warning) {
-                    g_was_legacy_upgrade = true;
+#ifdef OVERLAY_STANDALONE_TEST
+            {
+                static int layout_trace = -1;
+                if (layout_trace < 0) {
+                    char value[8];
+                    layout_trace = GetEnvironmentVariableA("OVERLAY_TEST_UI_TRACE", value, sizeof(value)) > 0 ? 1 : 0;
                 }
+                if (layout_trace) {
+                    ImVec2 imgui_size = ImGui::GetWindowSize();
+                    printf("[layout] scale=%.3f pad_x=%.2f content_w=%.2f native=%d,%d imgui=%.2f,%.2f\n",
+                           (double)ui_scale, (double)main_pad_x, (double)content_w,
+                           target_w, target_h, (double)imgui_size.x, (double)imgui_size.y);
+                    fflush(stdout);
+                }
+            }
+#endif
+
+            /* Auto-popup settings on first launch if RegisterHotKey failed.
+             * Only on the very first frame, never during gameplay. */
+            if (g_hotkey_conflict_on_init) {
                 g_hotkey_conflict_on_init = false;
-                g_vsync_legacy_warning    = false;
                 g_settings_open = true;
             }
         }
@@ -1503,6 +2049,69 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         ImGui::Begin(ui_text_settings(), &g_settings_open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
             // Track whether any relevant setting has changed
             bool settings_changed = false;
+            const float settings_scale = ImGui::GetFontSize() / OVERLAY_FONT_BASE_SIZE;
+            const ImVec4 hint_col(0.62f, 0.62f, 0.62f, 1.0f);
+            const ImVec4 section_col(0.66f, 0.76f, 0.90f, 1.0f);
+
+            /* Uniform compact section headings; controls inside each group
+             * follow the display order without extra separator lines. */
+            auto section_header = [&](const char* label_zh, const char* label_en) {
+                ImGui::Spacing();
+                ImGui::TextColored(section_col, "%s", LOC(label_zh, label_en));
+                ImGui::Separator();
+            };
+            auto small_hint = [&](const char* hint_zh, const char* hint_en) {
+                ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 0.82f);
+                ImGui::TextColored(hint_col, "%s", LOC(hint_zh, hint_en));
+                ImGui::PopFont();
+            };
+
+            /* ---- Appearance and window ---- */
+            section_header("外观与窗口", "Appearance & window");
+
+            /* Language: automatic detection or an explicit, persisted choice. */
+            {
+                int selected_language = g_config.language;
+                bool language_changed = false;
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(LOC("语言", "Language"));
+                ImGui::SameLine();
+                if (ImGui::RadioButton(LOC("自动", "Auto"), selected_language == OVERLAY_LANGUAGE_AUTO)) {
+                    selected_language = OVERLAY_LANGUAGE_AUTO;
+                    language_changed = true;
+                }
+                OVERLAY_TRACE_UI_ITEM("language_auto", selected_language == OVERLAY_LANGUAGE_AUTO);
+                ImGui::SameLine();
+                if (ImGui::RadioButton("简体中文", selected_language == OVERLAY_LANGUAGE_ZH)) {
+                    selected_language = OVERLAY_LANGUAGE_ZH;
+                    language_changed = true;
+                }
+                OVERLAY_TRACE_UI_ITEM("language_zh", selected_language == OVERLAY_LANGUAGE_ZH);
+                ImGui::SameLine();
+                if (ImGui::RadioButton("English", selected_language == OVERLAY_LANGUAGE_EN)) {
+                    selected_language = OVERLAY_LANGUAGE_EN;
+                    language_changed = true;
+                }
+                OVERLAY_TRACE_UI_ITEM("language_en", selected_language == OVERLAY_LANGUAGE_EN);
+                if (language_changed) {
+                    g_config.language = selected_language;
+                    detect_system_language(g_config.language);
+                    settings_changed = true;
+                }
+            }
+
+            ImGui::SetNextItemWidth(230.0f * settings_scale);
+            if (ImGui::InputTextWithHint(LOC("自定义标题", "Custom title"),
+                                         LOC("默认：说话列表", "Default: Speaking Users"),
+                                         g_config.custom_title, sizeof(g_config.custom_title),
+                                         ImGuiInputTextFlags_None)) {
+                settings_changed = true;
+            }
+            OVERLAY_TRACE_UI_ITEM("custom_title", ImGui::IsItemActive());
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                overlay_trim_title(g_config.custom_title);
+                settings_changed = true;
+            }
 
             float a = g_config.alpha;
             if (ImGui::SliderFloat(LOC("窗口透明度", "Window opacity"), &a, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_None)) settings_changed = true;
@@ -1523,15 +2132,69 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     LOC("文字透明度不低于 0.2。\n勾选后可调低。", "Text opacity has a minimum of 0.2.\nCheck to allow lower values."));
             }
 
-            ImGui::Separator();
-
-            if (ImGui::SliderFloat(LOC("缩放", "Scale"), &g_config.window_scale, 1.0f, 4.0f, "%.1f", ImGuiSliderFlags_None)) settings_changed = true;
+            /* Status swatches open the built-in RGB picker; each change is
+             * applied to the live overlay and saved immediately. */
+            ImGui::TextUnformatted(LOC("状态颜色", "Status colors"));
             {
-                ImGuiIO& io = ImGui::GetIO();
-                io.FontGlobalScale = g_config.window_scale;
+                static int popup_state = -1;
+                const int order[OVERLAY_STATE_COLOR_COUNT] = {
+                    OVERLAY_STATE_TALKING, OVERLAY_STATE_WHISPER, OVERLAY_STATE_SHOUT,
+                    OVERLAY_STATE_MUTED, OVERLAY_STATE_IDLE
+                };
+                const float swatch_size = 22.0f * settings_scale;
+                for (int n = 0; n < OVERLAY_STATE_COLOR_COUNT; n++) {
+                    int state = order[n];
+                    if (n > 0) ImGui::SameLine(0.0f, 10.0f * settings_scale);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(ui_text_status(state));
+                    ImGui::SameLine(0.0f, 5.0f * settings_scale);
+                    ImVec4 swatch(g_config.state_colors[state][0], g_config.state_colors[state][1],
+                                  g_config.state_colors[state][2], 1.0f);
+                    char color_id[32];
+                    snprintf(color_id, sizeof(color_id), "##state_color_%d", state);
+                    if (ImGui::ColorButton(color_id, swatch, ImGuiColorEditFlags_NoAlpha,
+                                           ImVec2(swatch_size, swatch_size))) {
+                        popup_state = state;
+                        ImGui::OpenPopup("##state_color_popup");
+                        overlay_request_ui_frames(2);
+                    }
+                    char trace_name[48];
+                    snprintf(trace_name, sizeof(trace_name), "color_%s", k_overlay_color_keys[state]);
+                    OVERLAY_TRACE_UI_ITEM(trace_name, popup_state == state && ImGui::IsPopupOpen("##state_color_popup"));
+                }
+
+                if (popup_state >= 0 && popup_state < OVERLAY_STATE_COLOR_COUNT
+                    && ImGui::BeginPopup("##state_color_popup")) {
+                    ImGui::TextUnformatted(ui_text_status(popup_state));
+                    ImGui::SetNextItemWidth(240.0f * settings_scale);
+                    ImGuiColorEditFlags picker_flags = ImGuiColorEditFlags_NoAlpha
+                        | ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_Uint8
+                        | ImGuiColorEditFlags_PickerHueBar | ImGuiColorEditFlags_InputRGB;
+                    if (ImGui::ColorPicker3("##state_color_picker", g_config.state_colors[popup_state], picker_flags)) {
+                        settings_changed = true;
+                    }
+                    overlay_config_t def = overlay_config_default();
+                    if (ImGui::SmallButton(LOC("恢复默认颜色", "Reset color"))) {
+                        memcpy(g_config.state_colors[popup_state], def.state_colors[popup_state],
+                               sizeof(g_config.state_colors[popup_state]));
+                        settings_changed = true;
+                    }
+                    OVERLAY_TRACE_UI_ITEM("color_reset", false);
+                    ImGui::EndPopup();
+                }
             }
 
-            ImGui::Separator();
+            if (ImGui::SliderFloat(LOC("缩放", "Scale"), &g_config.window_scale, 1.0f, 4.0f, "%.1f", ImGuiSliderFlags_None)) {
+                settings_changed = true;
+            }
+            /* Keep the slider layout stable while dragging or typing a value.
+             * Rebuild the atlas and style once, between frames, after the edit
+             * is committed; rebuilding on every intermediate value would move
+             * the active slider under the pointer. */
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                g_font_rebuild_pending = true;
+                overlay_request_ui_frames(1);
+            }
 
             if (ImGui::Checkbox(LOC("窗口置顶", "Always on top"), &g_config.always_on_top)) settings_changed = true;
 
@@ -1546,24 +2209,27 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     LOC("启用后将无法用鼠标点击窗口。\n使用快捷键可关闭穿透。", "Cannot click the window once enabled.\nUse the hotkey to disable passthrough."));
             }
 
-            ImGui::Separator();
+            /* ---- Speaker list ---- */
+            section_header("说话列表", "Speaker list");
 
             if (ImGui::SliderInt(LOC("可见发言人数", "Visible speakers"), &g_config.max_visible_speakers, 1, 64, "%d", ImGuiSliderFlags_None)) settings_changed = true;
 
-            ImGui::Separator();
+            if (ImGui::Checkbox(LOC("不重排（固定顺序）", "No reorder (fixed order)"), &g_config.fixed_speaker_order)) settings_changed = true;
+            OVERLAY_TRACE_UI_ITEM("fixed_order", g_config.fixed_speaker_order);
+            small_hint("列表外有人持续发言时，替换最久未发言的一行。",
+                       "When someone outside the list keeps speaking, they replace the least recently spoken row.");
+            if (g_config.fixed_speaker_order) {
+                small_hint("按首次出现的先后固定排列。",
+                           "Rows keep first-seen order.");
+            }
 
-            /* ---- User display options ---- */
             if (ImGui::Checkbox(LOC("一直显示所有用户", "Always show all users"), &g_config.show_all_users)) {
                 settings_changed = true;
                 if (g_config.show_all_users) {
                     g_config.show_recent_speakers = false;
                 }
             }
-            if (g_config.show_all_users) {
-                ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
-                    LOC("所有已知用户将始终显示在列表中。", "All known users will always be shown in the list."));
-            } else {
-                ImGui::Spacing();
+            if (!g_config.show_all_users) {
                 if (ImGui::Checkbox(LOC("显示刚刚发言的用户", "Show recently speaking users"), &g_config.show_recent_speakers)) settings_changed = true;
                 if (g_config.show_recent_speakers) {
                     if (ImGui::SliderFloat(LOC("空闲用户透明度", "Idle user opacity"), &g_config.idle_user_alpha, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_None)) settings_changed = true;
@@ -1571,38 +2237,23 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                         g_config.idle_user_alpha = 0.2f;
                     }
                     if (ImGui::SliderInt(LOC("空闲超时（秒）", "Idle timeout (s)"), &g_config.idle_timeout_seconds, 1, 120, "%d", ImGuiSliderFlags_None)) settings_changed = true;
-                    ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
+                    ImGui::TextColored(hint_col,
                         LOC("超过超时时间的用户将从当前列表隐藏。", "Idle users past the timeout are hidden from the list."));
                 } else {
-                    ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
+                    ImGui::TextColored(hint_col,
                         LOC("仅显示正在发言的用户。", "Only show users who are currently speaking."));
                 }
             }
 
-            ImGui::Spacing();
             if (ImGui::Checkbox(LOC("仅显示当前频道用户", "Only show current channel"), &g_config.show_current_channel_only)) settings_changed = true;
             if (g_config.show_current_channel_only) {
-                ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
+                ImGui::TextColored(hint_col,
                     LOC("仅显示与你在同一频道的用户。", "Only show users in the same channel as you."));
             }
 
-            ImGui::Separator();
-
-            if (ImGui::Checkbox(LOC("在 Mumble 输出日志", "Log to Mumble console"), &g_config.mumble_logging_enabled)) settings_changed = true;
-
-            ImGui::Separator();
-
-            /* ---- Debug options ---- */
-            ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
-                LOC("调试选项", "Debug options"));
-            if (ImGui::Checkbox(LOC("每10秒输出帧率到日志", "Log FPS every 10s"), &g_config.debug_show_fps)) settings_changed = true;
-
-            ImGui::Separator();
-
             /* ---- Global hotkeys ---- */
             {
-                ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
-                    LOC("全局快捷键", "Global hotkeys"));
+                section_header("全局快捷键", "Global hotkeys");
 
                 /* Format a Win32 VK + modifiers as a human-readable string using ImGui::GetKeyName */
                 auto format_hotkey = [](int vk, int mods) -> std::string {
@@ -1786,7 +2437,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     const float status_indent = ImGui::CalcTextSize("  ").x;
                     ImGui::Indent(status_indent);
                     if (rt.registered) {
-                        ImGui::TextColored(col_ok, "%s", LOC("已注册，当前有效。", "Registered and active."));
+                        ImGui::TextColored(col_ok, "%s", LOC("已生效", "Active"));
                     } else if (*pvk == 0) {
                         ImGui::TextColored(col_warn, "%s",
                             target_id == 1
@@ -1840,97 +2491,21 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 hotkey_button("显示窗口", "Show Window",
                     &g_config.hotkey_show_vk, &g_config.hotkey_show_mods, 2);
 
-                ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                    LOC("快捷键必须包含 Ctrl、Alt、Shift 之一；不支持 Windows 键组合与 F12。",
-                        "Hotkeys must include at least one of Ctrl, Alt, or Shift; Windows-key combinations and F12 are not supported."));
+                ImGui::TextColored(hint_col,
+                    LOC("需包含 Ctrl / Alt / Shift，不支持 Win 键与 F12。",
+                        "Must include Ctrl / Alt / Shift; Win-key combinations and F12 are not supported."));
             }
 
-            ImGui::Separator();
 
-            /* ---- Framerate control (multi-profile, no vsync by default) ---- */
-            {
-                ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
-                    LOC("帧率控制", "Framerate control"));
+            /* ---- Logging and debug ---- */
+            section_header("日志与调试", "Logging & debug");
 
-                /* Vsync toggle */
-                if (ImGui::Checkbox(LOC("垂直同步", "VSync"), &g_config.vsync_enabled)) settings_changed = true;
-                if (g_config.vsync_enabled) {
-                    ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f),
-                        LOC("部分系统上，开启垂直同步可能导致高 CPU 占用。",
-                            "On some systems, VSync may cause high CPU usage."));
-                }
-                if (g_was_legacy_upgrade) {
-                    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f),
-                        LOC("已从旧版配置升级，垂直同步已自动关闭。如需开启请手动勾选。",
-                            "VSync was turned off after upgrading from an older config. Re-enable it above if needed."));
-                }
-
-                /* Auto-detect monitor refresh rate */
-                {
-                    bool old_auto = g_config.auto_detect_refresh;
-                    if (ImGui::Checkbox(LOC("自动检测显示器刷新率", "Auto-detect monitor refresh rate"),
-                                        &g_config.auto_detect_refresh)) {
-                        settings_changed = true;
-                        if (g_config.auto_detect_refresh && !old_auto) {
-                            overlay_apply_auto_refresh();
-                        }
-                    }
-                }
-
-                ImGui::Separator();
-
-                /* Helper: FPS input with +/-1 buttons and 15/30/60 presets */
-                auto fps_input = [&](const char* label, const char* label_en, int* fps, bool disabled) {
-                    ImGui::Text("%s", LOC(label, label_en));
-                    ImGui::SameLine(180.0f);
-                    ImGui::PushItemWidth(60.0f);
-                    ImGuiInputTextFlags flags = ImGuiInputTextFlags_None;
-                    if (disabled) flags |= ImGuiInputTextFlags_ReadOnly;
-                    if (disabled) ImGui::BeginDisabled();
-                    if (ImGui::InputInt((std::string("##fps_") + label_en).c_str(), fps, 0, 0, flags)) {
-                        if (*fps < 15) *fps = 15;
-                        if (*fps > 400) *fps = 400;
-                        settings_changed = true;
-                    }
-                    if (disabled) ImGui::EndDisabled();
-                    ImGui::PopItemWidth();
-                    ImGui::SameLine();
-                    if (disabled) ImGui::BeginDisabled();
-                    if (ImGui::SmallButton((std::string("15##") + label_en).c_str())) { *fps = 15;  settings_changed = true; }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton((std::string("30##") + label_en).c_str())) { *fps = 30;  settings_changed = true; }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton((std::string("60##") + label_en).c_str())) { *fps = 60;  settings_changed = true; }
-                    if (disabled) ImGui::EndDisabled();
-                };
-
-                ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                    LOC("优先级：打开设置时 FPS > 可点击时 FPS > 点击穿透时 FPS。范围 15-400。",
-                        "Priority: Settings FPS > Clickable FPS > Passthrough FPS. Range 15-400."));
-
-                if (!g_config.vsync_enabled) {
-                    bool auto_locked = g_config.auto_detect_refresh;
-
-                    fps_input("点击穿透时 FPS", "Passthrough FPS", &g_config.fps_passthrough, false);
-                    fps_input("可点击时 FPS", "Clickable FPS", &g_config.fps_clickable, auto_locked);
-                    fps_input("打开设置时 FPS", "Settings FPS", &g_config.fps_settings_open, auto_locked);
-
-                    if (auto_locked) {
-                        ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                            LOC("可点击时 FPS 和打开设置时 FPS 已自动设为显示器刷新率。",
-                                "Clickable FPS and Settings FPS are set automatically from the monitor refresh rate."));
-                    }
-                } else {
-                    ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                        LOC("开启垂直同步时，上述帧率设置无效。",
-                            "When VSync is enabled, the FPS settings above have no effect."));
-                }
-            }
+            if (ImGui::Checkbox(LOC("在 Mumble 输出日志", "Log to Mumble console"), &g_config.mumble_logging_enabled)) settings_changed = true;
 
             // Only refresh window properties when the user actually changed a relevant setting
             if (settings_changed) {
                 apply_config_to_window();
+                overlay_request_ui_frames(2);
             }
 
             ImGui::Separator();
@@ -1967,6 +2542,10 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 g_config.mouse_passthrough = def.mouse_passthrough;
                 g_config.always_on_top     = def.always_on_top;
                 g_config.max_visible_speakers = def.max_visible_speakers;
+                g_config.fixed_speaker_order = def.fixed_speaker_order;
+                display_order_reset(&g_display_order);
+                g_order_fixed_mode = def.fixed_speaker_order;
+                g_order_visible_capacity = def.max_visible_speakers;
                 g_config.dangerous_alpha_allowed = def.dangerous_alpha_allowed;
                 g_config.show_all_users       = def.show_all_users;
                 g_config.show_recent_speakers = def.show_recent_speakers;
@@ -1974,11 +2553,10 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 g_config.idle_timeout_seconds = def.idle_timeout_seconds;
                 g_config.show_current_channel_only = def.show_current_channel_only;
                 g_config.mumble_logging_enabled = def.mumble_logging_enabled;
-                g_config.vsync_enabled      = def.vsync_enabled;
-                g_config.fps_passthrough    = def.fps_passthrough;
-                g_config.fps_clickable      = def.fps_clickable;
-                g_config.fps_settings_open  = def.fps_settings_open;
-                g_config.auto_detect_refresh = def.auto_detect_refresh;
+                g_config.language = def.language;
+                g_config.custom_title[0] = '\0';
+                memcpy(g_config.state_colors, def.state_colors, sizeof(g_config.state_colors));
+                detect_system_language(g_config.language);
                 g_config.hotkey_toggle_vk   = def.hotkey_toggle_vk;
                 g_config.hotkey_toggle_mods = def.hotkey_toggle_mods;
                 g_config.hotkey_show_vk     = def.hotkey_show_vk;
@@ -1986,18 +2564,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 /* Re-register all hotkeys with defaults */
                 unregister_all_hotkeys();
                 register_all_hotkeys();
-                /* Re-detect when resetting all settings */
-                overlay_apply_auto_refresh();
                 g_config.window_x = def.window_x;
                 g_config.window_y = def.window_y;
                 g_config.window_width = def.window_width;
                 g_config.window_height = def.window_height;
                 glfwSetWindowPos(g_window, g_config.window_x, g_config.window_y);
                 glfwSetWindowSize(g_window, g_config.window_width, g_config.window_height);
-                {
-                    ImGuiIO& io_reset = ImGui::GetIO();
-                    io_reset.FontGlobalScale = g_config.window_scale;
-                }
+                g_font_rebuild_pending = true;
                 settings_changed = true;
                 if (g_window_hidden) {
                     g_window_hidden = false;
@@ -2005,6 +2578,7 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     glfwShowWindow(g_window);
                 }
             }
+
 
             /* Save config to disk when settings change or panel is about to close */
             if (settings_changed || !g_settings_open) {
@@ -2076,15 +2650,17 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     LONG_PTR needed = exstyle | WS_EX_TOOLWINDOW;
                     needed &= ~WS_EX_APPWINDOW;
 
-                    /* Check if the current Z-order state matches the global setting */
+                    /* Detached Settings stays normal while open; the main overlay
+                     * is temporarily demoted instead. */
+                    bool secondary_topmost = g_config.always_on_top && !g_settings_open;
                     bool is_topmost = (exstyle & WS_EX_TOPMOST) != 0;
-                    bool needs_z_update = (is_topmost != g_config.always_on_top);
+                    bool needs_z_update = (is_topmost != secondary_topmost);
 
                     if (exstyle != needed || needs_z_update) {
                         SetWindowLongPtr(hwnd, GWL_EXSTYLE, needed);
 
                         /* Apply HWND_TOPMOST or HWND_NOTOPMOST dynamically */
-                        HWND insert_after = g_config.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST;
+                        HWND insert_after = secondary_topmost ? HWND_TOPMOST : HWND_NOTOPMOST;
                         SetWindowPos(hwnd, insert_after, 0, 0, 0, 0,
                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
                                      | SWP_FRAMECHANGED | SWP_NOREDRAW);
@@ -2094,90 +2670,44 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         }
     }
 
+    /* Place a newly created Settings viewport beside the list and keep it above
+     * the topmost overlay. Runs after ImGui has created/updated the platform
+     * window, so its real size and HWND are available. */
+    overlay_update_settings_window();
+
     glfwSwapBuffers(g_window);
-    PROF_TICK();
 
-    /* ---- Debug: periodic FPS + per-stage profiling (after full frame) ---- */
-    if (g_config.debug_show_fps) {
-        double now = glfwGetTime();
-        if (now - g_last_fps_log_time >= 10.0) {
-            g_last_fps_log_time = now;
-            if (g_prof_idx >= 4 && g_prof_freq.QuadPart > 0) {
-                double us[4];
-                const LARGE_INTEGER *prev = &g_prof_t0;
-                for (int pi = 0; pi < 4; pi++) {
-                    us[pi] = (double)(g_prof_t1[pi].QuadPart - prev->QuadPart)
-                           * 1000000.0 / (double)g_prof_freq.QuadPart;
-                    prev = &g_prof_t1[pi];
-                }
-                long long wrp_skip = 0, wrp_pass = 0;
-                OverlayGlfwAttribGetStats(&wrp_skip, &wrp_pass);
-                long long wrp_total = wrp_skip + wrp_pass;
-                int wrp_pct = wrp_total > 0 ? (int)(100LL * wrp_skip / wrp_total) : 0;
-                OW_LOGF("FPS: %.1f (tgt:%d)  [poll:%.0fus newfrm:%.0fus keys+speak:%.0fus ui+rendr+swap:%.0fus]  wrapper: %lld/%lld saved (%d%%)",
-                        (double)ImGui::GetIO().Framerate,
-                        g_frame_target_interval > 0.0 ? (int)(1.0 / g_frame_target_interval) : 0,
-                        us[0], us[1], us[2], us[3],
-                        wrp_skip, wrp_total, wrp_pct);
-            }
-        }
+    /* ---- Wait for work: event-driven for both the overlay and Settings ----
+     *
+     * Suspend in MsgWaitForMultipleObjects until a window/input/hotkey message
+     * arrives or a Mumble callback signals g_redraw_event. Finite timeouts are
+     * the next recent-speaker expiry, an outside speaker's debounce deadline,
+     * inspection-hold release confirmation, or a text cursor blink.
+     *
+     * Opening Settings, changing its layout, and rebuilding fonts need a few
+     * immediate follow-up frames. ImGui may also still hold trickled input for
+     * the next frame. Neither case runs a fixed-rate loop. */
+    if (g_settings_open != g_ui_settings_was_open) {
+        g_ui_settings_was_open = g_settings_open;
+        overlay_request_ui_frames(g_settings_open ? OVERLAY_UI_SETTLE_FRAMES : 2u);
     }
 
-    /* ---- Recalculate target FPS based on priority rules ---- */
-    if (!g_config.vsync_enabled && !g_window_hidden) {
-        int target_fps;
-        if (g_settings_open) {
-            /* Highest priority: settings panel is open */
-            target_fps = g_config.fps_settings_open;
-        } else if (!g_config.mouse_passthrough) {
-            /* Window is clickable (not in passthrough mode) */
-            target_fps = g_config.fps_clickable;
-        } else {
-            /* Passthrough mode */
-            target_fps = g_config.fps_passthrough;
-        }
-        if (target_fps < 1) target_fps = 1;
-        if (target_fps > 400) target_fps = 400;
-        g_frame_target_interval = 1.0 / (double)target_fps;
-    }
+    bool ui_input_pending = overlay_has_pending_input_events();
+    uint64_t ui_blink_deadline_ms = overlay_text_cursor_deadline_ms();
+    bool ui_followup_due = g_ui_followup_frames > 0;
+    if (ui_followup_due) g_ui_followup_frames--;
 
-    /* ---- Frame pacing via high-resolution waitable timer ----
-     * Sleeps the full remaining time in a single SetWaitableTimer call.
-     * The timer has sub-ms precision on Win10 1803+; any late-wake jitter
-     * (typically < 1 ms) is absorbed by g_last_frame_time resetting to the
-     * actual wall-clock time — it does not accumulate across frames.
-     * Fallback: Sleep() when no waitable timer is available (extremely rare). */
-    if (g_frame_target_interval > 0.0) {
-        double now = glfwGetTime();
-        if (g_last_frame_time > 0.0) {
-            double remaining = g_last_frame_time + g_frame_target_interval - now;
-
-            if (remaining > 0.0) {
-                if (g_frame_timer != NULL) {
-                    /* SetWaitableTimer with 100ns units.
-                     * Negative QuadPart = relative time. */
-                    LARGE_INTEGER due;
-                    due.QuadPart = (LONGLONG)(remaining * -10000000.0);
-                    if (due.QuadPart == 0) {
-                        due.QuadPart = -1;  /* minimum non-zero relative time */
-                    }
-                    SetWaitableTimer(g_frame_timer, &due, 0, NULL, NULL, FALSE);
-                    WaitForSingleObject(g_frame_timer, INFINITE);
-                } else {
-                    /* Last-resort fallback: Sleep().
-                     * On modern Windows with timeBeginPeriod(1) this gives ~1ms
-                     * granularity. Without it, ~15.6ms — but this path is only
-                     * reached if BOTH CreateWaitableTimerExW and CreateWaitableTimer
-                     * failed, which is extremely unlikely. */
-                    DWORD sleep_ms = (DWORD)(remaining * 1000.0);
-                    if (sleep_ms > 0) {
-                        Sleep(sleep_ms);
-                    }
-                }
-            }
+    DWORD timeout_ms = 0;
+    if (!ui_input_pending && !ui_followup_due) {
+        uint64_t wake_deadline_ms = order_deadline_ms;
+        if (inspect_deadline_ms != 0
+            && (wake_deadline_ms == 0 || inspect_deadline_ms < wake_deadline_ms)) {
+            wake_deadline_ms = inspect_deadline_ms;
         }
-        g_last_frame_time = glfwGetTime();
+        timeout_ms = overlay_next_wake_timeout_ms(poll_deadline_ms, wake_deadline_ms,
+                                                  ui_blink_deadline_ms);
     }
+    overlay_wait_for_work((uint32_t)timeout_ms);
 
     /* Track window position / size for config persistence */
     glfwGetWindowPos(g_window, &g_config.window_x, &g_config.window_y);
@@ -2189,20 +2719,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 /* ========================================================================
  * Shutdown
  * ======================================================================== */
-/* ---- atexit handler: ensure timeEndPeriod even on abnormal exit ---- */
-static void cleanup_time_period(void) {
-    if (g_using_time_period) {
-        timeEndPeriod(1);
-        g_using_time_period = false;
-    }
-}
-
 void overlay_window_shutdown(void) {
-    if (g_frame_timer != NULL) {
-        CloseHandle(g_frame_timer);
-        g_frame_timer = NULL;
+    if (g_redraw_event != NULL) {
+        HANDLE ev = g_redraw_event;
+        g_redraw_event = NULL;
+        CloseHandle(ev);
     }
-    cleanup_time_period();
 
     unregister_all_hotkeys();
 
@@ -2235,10 +2757,60 @@ void overlay_window_get_config(overlay_config_t *cfg) {
 /* ========================================================================
  * Request API — called from Mumble main thread
  * ======================================================================== */
+void overlay_window_request_redraw(void) {
+    HANDLE ev = (HANDLE)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&g_redraw_event, NULL, NULL);
+    if (ev != NULL) {
+        SetEvent(ev);
+    } else {
+        /* The render thread may not have created its event yet. Remember the
+         * request so init signals it immediately after creation. */
+        InterlockedExchange(&g_redraw_pending, 1);
+    }
+}
+
 void overlay_window_request_show(void) {
     g_request_show = true;
+    overlay_window_request_redraw();
+}
+
+void overlay_window_set_connected(bool connected) {
+    InterlockedExchange(&g_server_connected, connected ? 1 : 0);
+    overlay_window_request_redraw();
 }
 
 void overlay_window_request_reset_position(void) {
     g_request_reset_position = true;
+    overlay_window_request_redraw();
 }
+
+#ifdef OVERLAY_STANDALONE_TEST
+void overlay_test_trace_order(uint64_t now_ms, int connected, int frozen, int hold_pending,
+                              int fixed, int pinned, int pending, int display_count,
+                              const int *row_source, const uint32_t *user_ids, const int *states) {
+    static int trace_enabled = -1;
+    static char trace_line[32768];
+    static char trace_last[32768];
+    if (trace_enabled < 0) {
+        char value[8];
+        trace_enabled = GetEnvironmentVariableA("OVERLAY_TEST_ORDER_TRACE", value, sizeof(value)) > 0 ? 1 : 0;
+    }
+    if (!trace_enabled) return;
+
+    int used = snprintf(trace_line, sizeof(trace_line),
+        "[order] t=%llu conn=%d frozen=%d hold_pending=%d fixed=%d pinned=%d pending=%d rows=",
+        (unsigned long long)now_ms, connected, frozen, hold_pending, fixed, pinned, pending);
+    for (int di = 0; di < display_count && used > 0 && used < (int)sizeof(trace_line) - 32; di++) {
+        int src = row_source[di];
+        used += snprintf(trace_line + used, sizeof(trace_line) - (size_t)used,
+                         "%s%u:%d", di == 0 ? "" : ",", (unsigned)user_ids[src], states[src]);
+    }
+    const char *state_key = strstr(trace_line, " conn=");
+    if (used > 0 && state_key != NULL && strcmp(state_key, trace_last) != 0) {
+        strncpy(trace_last, state_key, sizeof(trace_last) - 1);
+        trace_last[sizeof(trace_last) - 1] = '\0';
+        printf("%s\n", trace_line);
+        fflush(stdout);
+    }
+}
+#endif

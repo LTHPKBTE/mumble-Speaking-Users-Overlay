@@ -178,26 +178,9 @@ static bool is_visible(const speaking_user_t *u, su_visible_mode_t mode,
     return (now_ms - u->last_spoke_ms) <= timeout_ms;
 }
 
-/* Returns true when a should be displayed before b. */
+/* Returns true when a should be listed before b. */
 static bool comes_before(const speaking_user_t *a, const speaking_user_t *b) {
-    bool a_active = is_active_state(a->state);
-    bool b_active = is_active_state(b->state);
-    if (a_active != b_active) {
-        return a_active;
-    }
-    if (a_active) {
-        if (a->speech_started_ms != b->speech_started_ms) {
-            return a->speech_started_ms > b->speech_started_ms;
-        }
-    } else if (a->ever_spoke != b->ever_spoke) {
-        return a->ever_spoke;
-    } else if (a->ever_spoke) {
-        if (a->last_spoke_ms != b->last_spoke_ms) {
-            return a->last_spoke_ms > b->last_spoke_ms;
-        }
-    } else if (a->join_seq != b->join_seq) {
-        return a->join_seq < b->join_seq;
-    }
+    if (a->join_seq != b->join_seq) return a->join_seq < b->join_seq;
     return a->user_id < b->user_id;
 }
 
@@ -234,4 +217,21 @@ int speaking_users_get_visible(speaking_user_t *out_array, int max_count,
     }
     LOCK_REL();
     return count;
+}
+
+uint64_t speaking_users_next_recent_expiry(const speaking_user_t *visible_rows,
+                                           int count, uint64_t now_ms,
+                                           int idle_timeout_seconds) {
+    if (visible_rows == NULL || count <= 0 || idle_timeout_seconds < 1) return 0;
+    uint64_t timeout_ms = (uint64_t)idle_timeout_seconds * 1000ULL;
+    uint64_t earliest = 0;
+    for (int i = 0; i < count; i++) {
+        const speaking_user_t *u = &visible_rows[i];
+        if (u->name[0] == '\0' || u->state != SU_PASSIVE || !u->ever_spoke) continue;
+        if (now_ms < u->last_spoke_ms) continue;
+        uint64_t expiry = u->last_spoke_ms + timeout_ms;
+        if (expiry < now_ms) continue; /* already hidden at this instant */
+        if (earliest == 0 || expiry < earliest) earliest = expiry;
+    }
+    return earliest;
 }
