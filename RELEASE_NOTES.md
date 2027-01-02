@@ -1,4 +1,8 @@
-## v0.2.1
+## v0.2.2
+
+### Hotfix
+
+- Fixed an issue where always-on-top could stop working.
 
 ### Changes
 
@@ -24,4 +28,4 @@ Windows only (other platforms untested).
 2. Open Mumble and go to `Settings` > `Plugins` > `Install Plugin`.
 3. Select `plugin.dll` and enable `Speaking Users Overlay`.
 
-Full changelog: https://github.com/LTHPKBTE/mumble-overlay-plugin/compare/v0.2.0...v0.2.1
+Full changelog: https://github.com/LTHPKBTE/mumble-overlay-plugin/compare/v0.2.0...v0.2.2
