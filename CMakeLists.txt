@@ -95,7 +95,7 @@ set(CIMGUI_BINDING
 
 # Backend implementations (C++)
 # imgui_impl_glfw.cpp is wrapped via imgui_impl_glfw_overlay.cpp to deduplicate
-# redundant glfwSetWindowAttrib() calls (e.g. MOUSE_PASSTHROUGH at ~320 fps).
+# redundant glfwSetWindowAttrib() calls (e.g. MOUSE_PASSTHROUGH during redraws).
 set(CIMGUI_BACKENDS
     ${CMAKE_SOURCE_DIR}/src/imgui_impl_glfw_overlay.cpp
     ${CMAKE_SOURCE_DIR}/src/glfw_attrib_wrapper.cpp

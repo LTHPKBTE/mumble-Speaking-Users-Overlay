@@ -12,12 +12,14 @@
  */
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 #include "misc/freetype/imgui_freetype.h"
 
 #include <GLFW/glfw3.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,8 +27,6 @@
 #include <string>
 
 #include <windows.h>
-#include <mmsystem.h>    /* timeBeginPeriod / timeEndPeriod for fallback timer */
-#pragma comment(lib, "winmm.lib")
 
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
@@ -36,10 +36,6 @@
 #include "display_order.h"
 #include "inspect_hold.h"
 #include "monotonic_clock.h"
-
-/* Forward-declare wrapper stats (don't include glfw_attrib_wrapper.h — its macro
- * would redirect glfwSetWindowAttrib in apply_config_to_window()). */
-bool OverlayGlfwAttribGetStats(long long *out_skipped, long long *out_passed);
 
 /* ========================================================================
  * Log callback — set by plugin.c to forward messages to Mumble
@@ -136,15 +132,8 @@ static bool             g_dpi_change_pending    = false;
 static bool             g_font_rebuild_pending  = false;
 static bool             g_freetype_loader_set   = false;
 
-/* ---- Display change flag (set by WM_DISPLAYCHANGE in window proc) ---- */
-static volatile bool    g_display_changed       = false;
-
 /* ---- RegisterHotKey conflict flag — triggers settings auto-popup on first frame ---- */
 static volatile bool    g_hotkey_conflict_on_init = false;
-
-/* ---- Legacy VSync flag — old config had VSync on; force off + warn on first frame ---- */
-static volatile bool    g_vsync_legacy_warning    = false;
-static bool             g_was_legacy_upgrade      = false;  /* persists after popup, for UI warning */
 
 /* ---- Optimization: cached values to avoid redundant work ---- */
 static bool   g_last_topmost     = true;    /* last always_on_top for viewport mgmt */
@@ -175,33 +164,13 @@ static float   g_drag_mouse_y = 0.0f;
 /* ---- Height auto-sizing ---- */
 static int     g_last_content_h = 0;
 
-/* ---- Debug FPS periodic logging ---- */
-static double  g_last_fps_log_time = 0.0;
-
-/* ---- Per-frame profiling (always active, only logged when debug_show_fps is on) ---- */
-#define PROF_SAMPLES 5
-static LARGE_INTEGER g_prof_freq;
-static LARGE_INTEGER g_prof_t0;
-static LARGE_INTEGER g_prof_t1[PROF_SAMPLES];
-static int           g_prof_idx = 0;
-static void prof_tick(void) {
-    if (g_prof_idx < PROF_SAMPLES) {
-        QueryPerformanceCounter(&g_prof_t1[g_prof_idx]);
-        g_prof_idx++;
-    }
-}
-/* Always reset at frame start — QPC is ~20 ns, negligible overhead. */
-#define PROF_BEGIN() do { g_prof_idx = 0; QueryPerformanceCounter(&g_prof_t0); } while(0)
-#define PROF_TICK() prof_tick()
-
-/* ---- High-resolution waitable timer (replaces Sleep + timeBeginPeriod) ---- */
-static HANDLE  g_frame_timer = NULL;
-static bool    g_using_time_period = false;  /* true if fallback timer needed timeBeginPeriod */
-static void cleanup_time_period(void);  /* forward decl — defined near shutdown */
-
-/* ---- Current effective target interval (determined each frame from priority rules) ---- */
-static double  g_frame_target_interval = 0.0;
-static double  g_last_frame_time       = 0.0;
+/* ---- Redraw scheduling ----
+ * followup_frames counts transient frames still owed after the current one
+ * (layout settling, viewport placement, font rebuilds). Timed redraws such as
+ * the text cursor blink are handled separately through a monotonic deadline. */
+#define OVERLAY_UI_SETTLE_FRAMES 8u
+static uint32_t g_ui_followup_frames = 0;
+static bool     g_ui_settings_was_open = false;
 
 /* ---- Global hotkeys: RegisterHotKey ---- */
 #define HOTKEY_ID_TOGGLE         100
@@ -256,10 +225,12 @@ static void unregister_all_hotkeys(void);
 static float clamp01f(float v);
 static ImVec4 with_text_alpha(ImVec4 color);
 static void overlay_rebuild_fonts_and_style(void);
-static void overlay_handle_font_rebuilds(void);
+static bool overlay_handle_font_rebuilds(void);
 static void overlay_update_settings_window(void);
+static void overlay_request_ui_frames(uint32_t frames);
 static void overlay_wait_for_work(uint32_t timeout_ms);
-static DWORD overlay_next_wake_timeout_ms(uint64_t poll_deadline_ms, uint64_t order_deadline_ms);
+static DWORD overlay_next_wake_timeout_ms(uint64_t poll_deadline_ms, uint64_t order_deadline_ms,
+                                          uint64_t ui_deadline_ms);
 
 /* ========================================================================
  * Fonts: FreeType + LightHinting, system Segoe UI + Microsoft YaHei
@@ -449,7 +420,8 @@ static void overlay_rebuild_fonts_and_style(void) {
             (cjk_name != NULL && primary_name != cjk_name) ? cjk_name : "");
 }
 
-static void overlay_handle_font_rebuilds(void) {
+static bool overlay_handle_font_rebuilds(void) {
+    bool rebuilt = false;
 #ifdef OVERLAY_STANDALONE_TEST
     /* Test harness only: exercise the same runtime atlas/style rebuild used
      * by DPI changes and the scale slider, optionally at a new user scale. */
@@ -485,7 +457,9 @@ static void overlay_handle_font_rebuilds(void) {
     if (g_font_rebuild_pending) {
         g_font_rebuild_pending = false;
         overlay_rebuild_fonts_and_style();
+        rebuilt = true;
     }
+    return rebuilt;
 }
 
 /* ========================================================================
@@ -674,59 +648,6 @@ static bool replace_registered_hotkey(int slot, int vk, int mods) {
 }
 
 /* ========================================================================
- * Auto-detect monitor refresh rate (30-350 Hz, clamped)
- * Returns the detected rate, or 0 on failure.
- * ======================================================================== */
-static int detect_monitor_refresh_rate(void) {
-    if (g_window == NULL) return 0;
-
-    /* Find which monitor the window centre falls on */
-    int wx, wy, ww, wh;
-    glfwGetWindowPos(g_window, &wx, &wy);
-    glfwGetWindowSize(g_window, &ww, &wh);
-    int cx = wx + ww / 2;
-    int cy = wy + wh / 2;
-
-    int count;
-    GLFWmonitor** monitors = glfwGetMonitors(&count);
-    for (int i = 0; i < count; i++) {
-        int mx, my, mw, mh;
-        glfwGetMonitorWorkarea(monitors[i], &mx, &my, &mw, &mh);
-        if (cx >= mx && cx < mx + mw && cy >= my && cy < my + mh) {
-            const GLFWvidmode* mode = glfwGetVideoMode(monitors[i]);
-            if (mode != NULL && mode->refreshRate > 0) {
-                int rate = (int)(mode->refreshRate + 0.5f);
-                if (rate < 30)  return 30;
-                if (rate > 350) return 350;
-                return rate;
-            }
-            break;
-        }
-    }
-    /* Fallback: try the primary monitor */
-    if (count > 0) {
-        const GLFWvidmode* mode = glfwGetVideoMode(monitors[0]);
-        if (mode != NULL && mode->refreshRate > 0) {
-            int rate = (int)(mode->refreshRate + 0.5f);
-            if (rate < 30)  return 30;
-            if (rate > 350) return 350;
-            return rate;
-        }
-    }
-    return 0;
-}
-
-/* Apply the auto-detected refresh rate to the continuous settings-panel FPS. */
-static void overlay_apply_auto_refresh(void) {
-    if (!g_config.auto_detect_refresh) return;
-    int rate = detect_monitor_refresh_rate();
-    if (rate > 0) {
-        g_config.fps_settings_open = rate;
-        OW_LOGF("Auto-detected monitor refresh rate: %d Hz", rate);
-    }
-}
-
-/* ========================================================================
  * Configuration defaults
  * ======================================================================== */
 overlay_config_t overlay_config_default(void) {
@@ -749,12 +670,6 @@ overlay_config_t overlay_config_default(void) {
     cfg.idle_timeout_seconds = 5;
     cfg.show_current_channel_only = false;
     cfg.mumble_logging_enabled = true;
-    cfg.debug_show_fps = false;
-    cfg.vsync_enabled    = false;
-    cfg.fps_passthrough  = 15;
-    cfg.fps_clickable    = 60;
-    cfg.fps_settings_open = 60;
-    cfg.auto_detect_refresh = true;
     cfg.hotkey_toggle_vk   = 'P';
     cfg.hotkey_toggle_mods = MOD_CONTROL | MOD_SHIFT;
     cfg.hotkey_show_vk     = 'H';
@@ -818,12 +733,6 @@ static void overlay_config_save(void) {
     fprintf(f, "idle_timeout_seconds=%d\n", g_config.idle_timeout_seconds);
     fprintf(f, "show_current_channel_only=%d\n", g_config.show_current_channel_only ? 1 : 0);
     fprintf(f, "mumble_logging_enabled=%d\n", g_config.mumble_logging_enabled ? 1 : 0);
-    fprintf(f, "debug_show_fps=%d\n", g_config.debug_show_fps ? 1 : 0);
-    fprintf(f, "vsync_enabled=%d\n", g_config.vsync_enabled ? 1 : 0);
-    fprintf(f, "fps_passthrough=%d\n", g_config.fps_passthrough);
-    fprintf(f, "fps_clickable=%d\n", g_config.fps_clickable);
-    fprintf(f, "fps_settings_open=%d\n", g_config.fps_settings_open);
-    fprintf(f, "auto_detect_refresh=%d\n", g_config.auto_detect_refresh ? 1 : 0);
     fprintf(f, "hotkey_toggle_vk=%d\n",   g_config.hotkey_toggle_vk);
     fprintf(f, "hotkey_toggle_mods=%d\n",  g_config.hotkey_toggle_mods);
     fprintf(f, "hotkey_show_vk=%d\n",     g_config.hotkey_show_vk);
@@ -831,15 +740,9 @@ static void overlay_config_save(void) {
     fclose(f);
 }
 
-/* Set to true by overlay_config_load when legacy config keys are detected.
- * Used to force VSync off on upgrade (old configs often had it enabled, which
- * causes high CPU usage from GPU driver busy-wait). */
-static bool g_config_is_legacy = false;
-
 static void overlay_config_load(overlay_config_t *cfg) {
     /* Start from defaults, then override from file if it exists */
     *cfg = overlay_config_default();
-    g_config_is_legacy = false;
 
     const char *cfg_path = overlay_config_path();
     if (!cfg_path) {
@@ -888,28 +791,6 @@ static void overlay_config_load(overlay_config_t *cfg) {
         else if (sscanf(line, "show_current_channel_only=%d", &ival) == 1) cfg->show_current_channel_only = (ival != 0);
         else if (sscanf(line, "dangerous_alpha_allowed=%d", &ival) == 1) cfg->dangerous_alpha_allowed = (ival != 0);
         else if (sscanf(line, "mumble_logging_enabled=%d", &ival) == 1) cfg->mumble_logging_enabled = (ival != 0);
-        else if (sscanf(line, "debug_show_fps=%d", &ival) == 1) cfg->debug_show_fps = (ival != 0);
-        else if (sscanf(line, "custom_fps_enabled=%d", &ival) == 1) {
-            /* backward compat: old flag → modern split config.
-             * VSync is forced off on legacy upgrade regardless of old setting
-             * — GPU driver busy-wait at high refresh rates makes it undesirable
-             * for an overlay. The user can re-enable it in settings if desired. */
-            g_config_is_legacy = true;
-            cfg->fps_passthrough  = 15;
-            cfg->fps_clickable    = 60;
-            cfg->fps_settings_open = 60;
-            /* vsync stays at default (false) */
-        }
-        else if (sscanf(line, "custom_fps_value=%d", &ival) == 1) {
-            /* backward compat: apply old single-value setting to modern split config */
-            cfg->fps_clickable    = ival;
-            cfg->fps_settings_open = ival;
-        }
-        else if (sscanf(line, "vsync_enabled=%d", &ival) == 1) cfg->vsync_enabled = (ival != 0);
-        else if (sscanf(line, "fps_passthrough=%d", &ival) == 1) cfg->fps_passthrough = ival;
-        else if (sscanf(line, "fps_clickable=%d", &ival) == 1) cfg->fps_clickable = ival;
-        else if (sscanf(line, "fps_settings_open=%d", &ival) == 1) cfg->fps_settings_open = ival;
-        else if (sscanf(line, "auto_detect_refresh=%d", &ival) == 1) cfg->auto_detect_refresh = (ival != 0);
         else if (sscanf(line, "hotkey_toggle_vk=%d", &ival) == 1)   cfg->hotkey_toggle_vk = ival;
         else if (sscanf(line, "hotkey_toggle_mods=%d", &ival) == 1)  cfg->hotkey_toggle_mods = ival;
         else if (sscanf(line, "hotkey_show_vk=%d", &ival) == 1)     cfg->hotkey_show_vk = ival;
@@ -959,19 +840,6 @@ int overlay_window_init(const overlay_config_t *cfg) {
         g_config.dangerous_alpha_allowed = cfg->dangerous_alpha_allowed;
         g_config.idle_timeout_seconds = cfg->idle_timeout_seconds;
         g_config.mumble_logging_enabled = cfg->mumble_logging_enabled;
-        g_config.vsync_enabled      = cfg->vsync_enabled;
-        g_config.fps_passthrough    = cfg->fps_passthrough;
-        g_config.fps_clickable      = cfg->fps_clickable;
-        g_config.fps_settings_open  = cfg->fps_settings_open;
-        g_config.auto_detect_refresh = cfg->auto_detect_refresh;
-
-        /* Legacy config upgrade: force VSync off. Old configs often had it
-         * enabled, which causes high CPU usage from GPU driver busy-wait.
-         * The first frame will pop up settings with a notice. */
-        if (g_config_is_legacy) {
-            g_config.vsync_enabled = false;
-            g_vsync_legacy_warning = true;
-        }
 
         if (cfg->hotkey_toggle_vk != 0 || cfg->hotkey_toggle_mods != 0) {
             g_config.hotkey_toggle_vk   = cfg->hotkey_toggle_vk;
@@ -1036,32 +904,7 @@ int overlay_window_init(const overlay_config_t *cfg) {
     g_freetype_loader_set = false;
 
     glfwMakeContextCurrent(g_window);
-    if (g_config.vsync_enabled) {
-        glfwSwapInterval(1);
-        g_frame_target_interval = 0.0;
-    } else {
-        glfwSwapInterval(0);
-        g_frame_target_interval = 1.0 / (double)g_config.fps_passthrough;
-    }
-
-    /* Auto-detect monitor refresh rate on first start (before applying config). */
-    overlay_apply_auto_refresh();
-
-    /* Create high-resolution waitable timer (Win10 1803+, no global side effects). */
-    g_frame_timer = CreateWaitableTimerExW(NULL, NULL,
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-        TIMER_ALL_ACCESS);
-    /* Fallback to regular waitable timer on older Windows (< 1803).
-     * Regular waitable timers use the system default resolution (~15.6 ms),
-     * so we need timeBeginPeriod(1) for acceptable frame pacing. */
-    if (g_frame_timer == NULL) {
-        g_frame_timer = CreateWaitableTimer(NULL, TRUE, NULL);
-        if (g_frame_timer != NULL) {
-            timeBeginPeriod(1);
-            g_using_time_period = true;
-            atexit(cleanup_time_period);  /* ensure timeEndPeriod even on abnormal exit */
-        }
-    }
+    glfwSwapInterval(0);
 
     /* --- Dear ImGui --- */
     IMGUI_CHECKVERSION();
@@ -1128,9 +971,8 @@ int overlay_window_init(const overlay_config_t *cfg) {
 
     /* Initialise optimisation cache to match the freshly loaded config. */
     g_last_topmost   = g_config.always_on_top;
-
-    /* Init profiling timer frequency */
-    QueryPerformanceFrequency(&g_prof_freq);
+    g_ui_followup_frames = 0;
+    g_ui_settings_was_open = false;
 
     /* Show the window only after the initial native state has been applied. */
     if (!g_window_hidden) {
@@ -1220,12 +1062,6 @@ static LRESULT CALLBACK overlay_window_proc(HWND hwnd, UINT msg, WPARAM wParam, 
         }
     }
 
-    /* Display mode changed (resolution / refresh rate / monitor plugged).
-     * Set flag to re-detect on next frame — cheap, low-frequency event. */
-    if (msg == WM_DISPLAYCHANGE) {
-        g_display_changed = true;
-    }
-
     /* GLFW's Win32 backend applies the suggested rectangle for WM_DPICHANGED
      * and updates its content-scale state. Mark the font/style rebuild here,
      * then let the original window procedure perform the resize. */
@@ -1261,21 +1097,6 @@ static void apply_config_to_window(void) {
     bool overlay_topmost = g_config.always_on_top && !g_settings_open;
     glfwSetWindowAttrib(g_window, GLFW_FLOATING,
         overlay_topmost ? GLFW_TRUE : GLFW_FALSE);
-
-    /* Apply vsync / framerate limiter.
-     * Vsync is off by default (NVIDIA/AMD drivers busy-wait on vsync, burning CPU).
-     * Framerate is controlled via a high-resolution waitable timer per-frame. */
-    if (g_config.vsync_enabled) {
-        glfwSwapInterval(1);
-        g_frame_target_interval = 0.0;
-    } else {
-        glfwSwapInterval(0);
-        /* Start with passthrough FPS — real FPS is recalculated each frame by priority rules. */
-        int fps = g_config.fps_passthrough;
-        if (fps < 1) fps = 15;
-        if (fps > 400) fps = 400;
-        g_frame_target_interval = 1.0 / (double)fps;
-    }
 
     /* Let GLFW track the native mouse-passthrough state (GLFW 3.3.2+) */
 #if defined(GLFW_MOUSE_PASSTHROUGH)
@@ -1462,9 +1283,42 @@ const overlay_config_t* overlay_window_get_config_ptr(void) {
 }
 
 /* ========================================================================
- * Event-driven wait helpers (settings panel closed)
+ * Event-driven wait helpers
  * ======================================================================== */
-static DWORD overlay_next_wake_timeout_ms(uint64_t poll_deadline_ms, uint64_t order_deadline_ms) {
+static void overlay_request_ui_frames(uint32_t frames) {
+    if (frames > g_ui_followup_frames) g_ui_followup_frames = frames;
+}
+
+/* ImGui trickles rapid input across frames. Continue immediately while its
+ * input queue still holds events so no click, key or wheel step waits for the
+ * next OS message. */
+static bool overlay_has_pending_input_events(void) {
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    return ctx != NULL && ctx->InputEventsQueue.Size > 0;
+}
+
+/* Temporary numeric entry in a slider uses ImGui's text input. Its blinking
+ * cursor is the only continuous visual timer; wake just after each phase. */
+static uint64_t overlay_text_cursor_deadline_ms(void) {
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    if (ctx == NULL || !ctx->IO.ConfigInputTextCursorBlink) return 0;
+    if (!ctx->PlatformImeData.WantTextInput) return 0;
+
+    double cursor = (double)ctx->InputTextState.CursorAnim;
+    double remaining;
+    if (cursor <= 0.0) {
+        remaining = 0.8 - cursor;
+    } else {
+        double phase = fmod(cursor, 1.2);
+        remaining = phase <= 0.8 ? 0.8 - phase : 1.2 - phase;
+    }
+    if (remaining < 0.0) remaining = 0.0;
+    uint64_t delay_ms = (uint64_t)(remaining * 1000.0) + 2;
+    return monotonic_now_ms() + delay_ms;
+}
+
+static DWORD overlay_next_wake_timeout_ms(uint64_t poll_deadline_ms, uint64_t order_deadline_ms,
+                                          uint64_t ui_deadline_ms) {
     uint64_t now_ms = monotonic_now_ms();
     uint64_t earliest = 0;
 
@@ -1474,6 +1328,7 @@ static DWORD overlay_next_wake_timeout_ms(uint64_t poll_deadline_ms, uint64_t or
     };
     consider(poll_deadline_ms);   /* next recent-speaker idle expiry */
     consider(order_deadline_ms);  /* outside speaker debounce or inspection-hold release */
+    consider(ui_deadline_ms);     /* text cursor blink */
 
     DWORD timeout_ms = INFINITE;
     if (earliest != 0) {
@@ -1484,23 +1339,6 @@ static DWORD overlay_next_wake_timeout_ms(uint64_t poll_deadline_ms, uint64_t or
         } else {
             uint64_t remaining = earliest - now_ms;
             timeout_ms = remaining >= (uint64_t)INFINITE ? INFINITE : (DWORD)remaining;
-        }
-    }
-
-    /* Keep periodic FPS diagnostics alive even when nothing else wakes us. */
-    if (g_config.debug_show_fps) {
-        double remaining_s = 10.0 - (glfwGetTime() - g_last_fps_log_time);
-        DWORD debug_timeout_ms;
-        if (remaining_s <= 0.0) {
-            debug_timeout_ms = 1;
-        } else if (remaining_s * 1000.0 >= (double)INFINITE) {
-            debug_timeout_ms = INFINITE;
-        } else {
-            debug_timeout_ms = (DWORD)(remaining_s * 1000.0 + 0.999);
-            if (debug_timeout_ms == 0) debug_timeout_ms = 1;
-        }
-        if (timeout_ms == INFINITE || debug_timeout_ms < timeout_ms) {
-            timeout_ms = debug_timeout_ms;
         }
     }
     return timeout_ms;
@@ -1528,15 +1366,13 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         return false;
     }
 
-    /* Do not sleep and return early while the window is hidden.
-     * Skipping frames would stop ImGui input and detached settings viewports from being pumped. */
-    PROF_BEGIN();
     glfwPollEvents();
-    PROF_TICK();
 
     /* DPI changes arrive during glfwPollEvents. Rebuild before NewFrame so the
      * new atlas and scaled style are used by this very frame. */
-    overlay_handle_font_rebuilds();
+    if (overlay_handle_font_rebuilds()) {
+        overlay_request_ui_frames(2);
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     if (g_config.mouse_passthrough && !io.WantCaptureMouse) {
@@ -1548,14 +1384,6 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
-    PROF_TICK();
-
-    /* ---- Process display change (monitor resolution / refresh rate) ---- */
-    if (g_display_changed) {
-        g_display_changed = false;
-        overlay_apply_auto_refresh();
-        apply_config_to_window();
-    }
 
     /* ---- Recovery safety: never stay click-through or hidden without its key ---- */
     if (g_config.mouse_passthrough && !g_hotkey_runtime[HOTKEY_SLOT_TOGGLE].registered) {
@@ -1621,7 +1449,6 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                                  OVERLAY_MAX_POLL_USERS, &poll_deadline_ms) : 0;
     if (user_count < 0) user_count = 0;
     if (user_count > OVERLAY_MAX_POLL_USERS) user_count = OVERLAY_MAX_POLL_USERS;
-    PROF_TICK();
 
     /* The registry supplies every visible candidate in stable first-seen
      * order. The roster decides which of them occupy the pinned rows. */
@@ -2019,8 +1846,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             int cur_w, cur_h;
             glfwGetWindowSize(g_window, &cur_w, &cur_h);
             
-            // 2-pixel tolerance to prevent infinite resize loops at the OS level.
-            // This fixes TopMost and OBS capture breaking due to 60 FPS continuous resizing.
+            // 2-pixel tolerance prevents repeated native resizes at the boundary,
+            // keeping TopMost and OBS capture stable.
             if (abs(cur_w - target_w) > 2 || abs(cur_h - target_h) > 2) {
                 glfwSetWindowSize(g_window, target_w, target_h);
                 g_config.window_width = target_w;
@@ -2028,16 +1855,10 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             }
             g_first_frame = false;
 
-            /* Auto-popup settings on first launch if:
-             * - RegisterHotKey failed (conflict), or
-             * - Config was upgraded from a legacy version (VSync forced off).
+            /* Auto-popup settings on first launch if RegisterHotKey failed.
              * Only on the very first frame, never during gameplay. */
-            if (g_hotkey_conflict_on_init || g_vsync_legacy_warning) {
-                if (g_vsync_legacy_warning) {
-                    g_was_legacy_upgrade = true;
-                }
+            if (g_hotkey_conflict_on_init) {
                 g_hotkey_conflict_on_init = false;
-                g_vsync_legacy_warning    = false;
                 g_settings_open = true;
             }
         }
@@ -2398,77 +2219,15 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
             }
 
 
-            /* ---- Framerate control ---- */
-            section_header("帧率控制", "Framerate control");
-
-            if (ImGui::Checkbox(LOC("垂直同步", "VSync"), &g_config.vsync_enabled)) settings_changed = true;
-            if (g_config.vsync_enabled) {
-                ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f),
-                    LOC("部分系统上，开启垂直同步可能导致高 CPU 占用。",
-                        "On some systems, VSync may cause high CPU usage."));
-            }
-            if (g_was_legacy_upgrade) {
-                ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f),
-                    LOC("已从旧版配置升级，垂直同步已自动关闭。如需开启请手动勾选。",
-                        "VSync was turned off after upgrading from an older config. Re-enable it above if needed."));
-            }
-
-            {
-                bool old_auto = g_config.auto_detect_refresh;
-                if (ImGui::Checkbox(LOC("自动检测显示器刷新率", "Auto-detect monitor refresh rate"),
-                                    &g_config.auto_detect_refresh)) {
-                    settings_changed = true;
-                    if (g_config.auto_detect_refresh && !old_auto) {
-                        overlay_apply_auto_refresh();
-                    }
-                }
-            }
-
-            /* Helper: FPS input with presets */
-            auto fps_input = [&](const char* label, const char* label_en, int* fps, bool disabled) {
-                ImGui::Text("%s", LOC(label, label_en));
-                ImGui::SameLine(180.0f);
-                ImGui::PushItemWidth(60.0f);
-                ImGuiInputTextFlags flags = ImGuiInputTextFlags_None;
-                if (disabled) flags |= ImGuiInputTextFlags_ReadOnly;
-                if (disabled) ImGui::BeginDisabled();
-                if (ImGui::InputInt((std::string("##fps_") + label_en).c_str(), fps, 0, 0, flags)) {
-                    if (*fps < 15) *fps = 15;
-                    if (*fps > 400) *fps = 400;
-                    settings_changed = true;
-                }
-                if (disabled) ImGui::EndDisabled();
-                ImGui::PopItemWidth();
-                ImGui::SameLine();
-                if (disabled) ImGui::BeginDisabled();
-                if (ImGui::SmallButton((std::string("15##") + label_en).c_str())) { *fps = 15;  settings_changed = true; }
-                ImGui::SameLine();
-                if (ImGui::SmallButton((std::string("30##") + label_en).c_str())) { *fps = 30;  settings_changed = true; }
-                ImGui::SameLine();
-                if (ImGui::SmallButton((std::string("60##") + label_en).c_str())) { *fps = 60;  settings_changed = true; }
-                if (disabled) ImGui::EndDisabled();
-            };
-
-            if (!g_config.vsync_enabled) {
-                fps_input("设置面板 FPS", "Settings panel FPS", &g_config.fps_settings_open, g_config.auto_detect_refresh);
-            } else {
-                ImGui::TextColored(hint_col,
-                    LOC("开启垂直同步时，上述帧率设置无效。",
-                        "When VSync is enabled, the FPS settings above have no effect."));
-            }
-            ImGui::TextColored(hint_col,
-                LOC("关闭设置后仅按需重绘。",
-                    "Redraws only when needed while Settings is closed."));
-
             /* ---- Logging and debug ---- */
             section_header("日志与调试", "Logging & debug");
 
             if (ImGui::Checkbox(LOC("在 Mumble 输出日志", "Log to Mumble console"), &g_config.mumble_logging_enabled)) settings_changed = true;
-            if (ImGui::Checkbox(LOC("每10秒输出帧率到日志", "Log FPS every 10s"), &g_config.debug_show_fps)) settings_changed = true;
 
             // Only refresh window properties when the user actually changed a relevant setting
             if (settings_changed) {
                 apply_config_to_window();
+                overlay_request_ui_frames(2);
             }
 
             ImGui::Separator();
@@ -2516,11 +2275,6 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 g_config.idle_timeout_seconds = def.idle_timeout_seconds;
                 g_config.show_current_channel_only = def.show_current_channel_only;
                 g_config.mumble_logging_enabled = def.mumble_logging_enabled;
-                g_config.vsync_enabled      = def.vsync_enabled;
-                g_config.fps_passthrough    = def.fps_passthrough;
-                g_config.fps_clickable      = def.fps_clickable;
-                g_config.fps_settings_open  = def.fps_settings_open;
-                g_config.auto_detect_refresh = def.auto_detect_refresh;
                 g_config.hotkey_toggle_vk   = def.hotkey_toggle_vk;
                 g_config.hotkey_toggle_mods = def.hotkey_toggle_mods;
                 g_config.hotkey_show_vk     = def.hotkey_show_vk;
@@ -2528,8 +2282,6 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                 /* Re-register all hotkeys with defaults */
                 unregister_all_hotkeys();
                 register_all_hotkeys();
-                /* Re-detect when resetting all settings */
-                overlay_apply_auto_refresh();
                 g_config.window_x = def.window_x;
                 g_config.window_y = def.window_y;
                 g_config.window_width = def.window_width;
@@ -2642,99 +2394,38 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
     overlay_update_settings_window();
 
     glfwSwapBuffers(g_window);
-    PROF_TICK();
 
-    /* ---- Debug: periodic FPS + per-stage profiling (after full frame) ---- */
-    if (g_config.debug_show_fps) {
-        double now = glfwGetTime();
-        if (now - g_last_fps_log_time >= 10.0) {
-            g_last_fps_log_time = now;
-            if (g_prof_idx >= 4 && g_prof_freq.QuadPart > 0) {
-                double us[4];
-                const LARGE_INTEGER *prev = &g_prof_t0;
-                for (int pi = 0; pi < 4; pi++) {
-                    us[pi] = (double)(g_prof_t1[pi].QuadPart - prev->QuadPart)
-                           * 1000000.0 / (double)g_prof_freq.QuadPart;
-                    prev = &g_prof_t1[pi];
-                }
-                long long wrp_skip = 0, wrp_pass = 0;
-                OverlayGlfwAttribGetStats(&wrp_skip, &wrp_pass);
-                long long wrp_total = wrp_skip + wrp_pass;
-                int wrp_pct = wrp_total > 0 ? (int)(100LL * wrp_skip / wrp_total) : 0;
-                OW_LOGF("FPS: %.1f (tgt:%d)  [poll:%.0fus newfrm:%.0fus keys+speak:%.0fus ui+rendr+swap:%.0fus]  wrapper: %lld/%lld saved (%d%%)",
-                        (double)ImGui::GetIO().Framerate,
-                        g_frame_target_interval > 0.0 ? (int)(1.0 / g_frame_target_interval) : 0,
-                        us[0], us[1], us[2], us[3],
-                        wrp_skip, wrp_total, wrp_pct);
-            }
-        }
+    /* ---- Wait for work: event-driven for both the overlay and Settings ----
+     *
+     * Suspend in MsgWaitForMultipleObjects until a window/input/hotkey message
+     * arrives or a Mumble callback signals g_redraw_event. Finite timeouts are
+     * the next recent-speaker expiry, an outside speaker's debounce deadline,
+     * inspection-hold release confirmation, or a text cursor blink.
+     *
+     * Opening Settings, changing its layout, and rebuilding fonts need a few
+     * immediate follow-up frames. ImGui may also still hold trickled input for
+     * the next frame. Neither case runs a fixed-rate loop. */
+    if (g_settings_open != g_ui_settings_was_open) {
+        g_ui_settings_was_open = g_settings_open;
+        overlay_request_ui_frames(g_settings_open ? OVERLAY_UI_SETTLE_FRAMES : 2u);
     }
 
-    /* ---- Wait for work: event-driven unless the Settings panel is open ----
-     *
-     * Settings closed:
-     *   Suspend in MsgWaitForMultipleObjects until a window/input/hotkey message
-     *   arrives or a Mumble callback signals g_redraw_event. The only finite
-     *   timeouts are the next recent-speaker expiry, an outside speaker's
-     *   debounce deadline, or confirmation that the pointer left during an
-     *   inspection hold, so no fixed passthrough/clickable FPS loop runs.
-     *
-     * Settings open:
-     *   Keep the interactive fixed-rate loop (fps_settings_open, or VSync),
-     *   paced with the existing high-resolution waitable timer. */
-    if (!g_settings_open) {
-        g_frame_target_interval = 0.0;
+    bool ui_input_pending = overlay_has_pending_input_events();
+    uint64_t ui_blink_deadline_ms = overlay_text_cursor_deadline_ms();
+    bool ui_followup_due = g_ui_followup_frames > 0;
+    if (ui_followup_due) g_ui_followup_frames--;
+
+    DWORD timeout_ms = 0;
+    if (!ui_input_pending && !ui_followup_due) {
         uint64_t wake_deadline_ms = order_deadline_ms;
         if (inspect_deadline_ms != 0
             && (wake_deadline_ms == 0 || inspect_deadline_ms < wake_deadline_ms)) {
             wake_deadline_ms = inspect_deadline_ms;
         }
-        DWORD timeout_ms = overlay_next_wake_timeout_ms(poll_deadline_ms, wake_deadline_ms);
-        overlay_wait_for_work((uint32_t)timeout_ms);
-    } else {
-        if (!g_config.vsync_enabled) {
-            int target_fps = g_config.fps_settings_open;
-            if (target_fps < 1) target_fps = 1;
-            if (target_fps > 400) target_fps = 400;
-            g_frame_target_interval = 1.0 / (double)target_fps;
-        } else {
-            g_frame_target_interval = 0.0;
-        }
-
-        /* ---- Frame pacing via high-resolution waitable timer ----
-         * Sleeps the full remaining time in a single SetWaitableTimer call.
-         * The timer has sub-ms precision on Win10 1803+; any late-wake jitter
-         * (typically < 1 ms) is absorbed by g_last_frame_time resetting to the
-         * actual wall-clock time — it does not accumulate across frames.
-         * Fallback: Sleep() when no waitable timer is available (extremely rare). */
-        if (g_frame_target_interval > 0.0) {
-            double now = glfwGetTime();
-            if (g_last_frame_time > 0.0) {
-                double remaining = g_last_frame_time + g_frame_target_interval - now;
-
-                if (remaining > 0.0) {
-                    if (g_frame_timer != NULL) {
-                        /* SetWaitableTimer with 100ns units.
-                         * Negative QuadPart = relative time. */
-                        LARGE_INTEGER due;
-                        due.QuadPart = (LONGLONG)(remaining * -10000000.0);
-                        if (due.QuadPart == 0) {
-                            due.QuadPart = -1;  /* minimum non-zero relative time */
-                        }
-                        SetWaitableTimer(g_frame_timer, &due, 0, NULL, NULL, FALSE);
-                        WaitForSingleObject(g_frame_timer, INFINITE);
-                    } else {
-                        /* Last-resort fallback: Sleep(). */
-                        DWORD sleep_ms = (DWORD)(remaining * 1000.0);
-                        if (sleep_ms > 0) {
-                            Sleep(sleep_ms);
-                        }
-                    }
-                }
-            }
-            g_last_frame_time = glfwGetTime();
-        }
+        timeout_ms = overlay_next_wake_timeout_ms(poll_deadline_ms, wake_deadline_ms,
+                                                  ui_blink_deadline_ms);
     }
+    overlay_wait_for_work((uint32_t)timeout_ms);
 
     /* Track window position / size for config persistence */
     glfwGetWindowPos(g_window, &g_config.window_x, &g_config.window_y);
@@ -2746,25 +2437,12 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 /* ========================================================================
  * Shutdown
  * ======================================================================== */
-/* ---- atexit handler: ensure timeEndPeriod even on abnormal exit ---- */
-static void cleanup_time_period(void) {
-    if (g_using_time_period) {
-        timeEndPeriod(1);
-        g_using_time_period = false;
-    }
-}
-
 void overlay_window_shutdown(void) {
-    if (g_frame_timer != NULL) {
-        CloseHandle(g_frame_timer);
-        g_frame_timer = NULL;
-    }
     if (g_redraw_event != NULL) {
         HANDLE ev = g_redraw_event;
         g_redraw_event = NULL;
         CloseHandle(ev);
     }
-    cleanup_time_period();
 
     unregister_all_hotkeys();
 

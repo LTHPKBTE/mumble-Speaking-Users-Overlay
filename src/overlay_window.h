@@ -44,12 +44,6 @@ typedef struct {
     int   idle_timeout_seconds; /* seconds before a passive user is pruned (only when show_recent_speakers) */
     bool  show_current_channel_only; /* only show users in the same channel as local user */
     bool  mumble_logging_enabled; /* whether to print log messages via MumbleAPI */
-    bool  debug_show_fps;         /* print FPS to Mumble log every 10 seconds (debug) */
-    bool  vsync_enabled;          /* use vsync for frame pacing (off by default, warns about driver busy-wait) */
-    int   fps_passthrough;        /* target FPS when mouse passthrough is active (15-400) */
-    int   fps_clickable;          /* target FPS when window is clickable (15-400) */
-    int   fps_settings_open;      /* target FPS when settings panel is open (15-400, highest priority) */
-    bool  auto_detect_refresh;    /* auto-detect monitor refresh rate for clickable/settings FPS */
 
     /* ---- Global hotkeys (saved as Win32 VK + modifiers) ---- */
     int   hotkey_toggle_vk;       /* Win32 virtual-key code for toggle passthrough (0 = unset) */

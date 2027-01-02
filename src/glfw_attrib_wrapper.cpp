@@ -1,10 +1,9 @@
 /*
  * glfw_attrib_wrapper.cpp — Deduplication wrapper for glfwSetWindowAttrib
  *
- * ImGui's GLFW backend calls glfwSetWindowAttrib(GLFW_MOUSE_PASSTHROUGH, ...)
- * every frame (~320 fps).  GLFW unconditionally forwards every call to the
- * Win32 platform layer (_glfwSetWindowMousePassthroughWin32 → SetWindowLongW),
- * consuming ~3.37 % CPU for a no-op state re-application.
+ * ImGui's GLFW backend re-applies window attributes through
+ * glfwSetWindowAttrib(). GLFW unconditionally forwards every call to its
+ * platform layer, even when the value is unchanged.
  *
  * This wrapper intercepts those calls (via the macro in glfw_attrib_wrapper.h)
  * and skips the platform call when the value hasn't changed.
@@ -37,16 +36,7 @@ struct AttribKeyHash {
 
 std::unordered_map<AttribKey, int, AttribKeyHash> g_cache;
 
-long long g_skipped = 0;
-long long g_passed  = 0;
-
 } // anonymous namespace
-
-bool OverlayGlfwAttribGetStats(long long *out_skipped, long long *out_passed) {
-    if (out_skipped) *out_skipped = g_skipped;
-    if (out_passed)  *out_passed  = g_passed;
-    return (g_skipped + g_passed) > 0;
-}
 
 void OverlayGlfwSetWindowAttrib(GLFWwindow *window, int attrib, int value)
 {
@@ -54,12 +44,10 @@ void OverlayGlfwSetWindowAttrib(GLFWwindow *window, int attrib, int value)
         const AttribKey key{window, attrib};
         const auto it = g_cache.find(key);
         if (it != g_cache.end() && it->second == value) {
-            g_skipped++;
             return;
         }
         g_cache[key] = value;
     }
 
-    g_passed++;
     ::glfwSetWindowAttrib(window, attrib, value);
 }
