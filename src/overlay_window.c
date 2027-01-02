@@ -1212,10 +1212,8 @@ static void apply_config_to_window(void) {
         g_config.mouse_passthrough = false;
     }
 
-    /* While the detached Settings window is open, temporarily demote the main
-     * overlay from topmost. The normal Settings window can then sit above the
-     * list and receive mouse input without fighting another topmost window. */
-    bool overlay_topmost = g_config.always_on_top && !g_settings_open;
+    /* Always-on-top covers both the overlay and its detached Settings window. */
+    bool overlay_topmost = g_config.always_on_top;
     glfwSetWindowAttrib(g_window, GLFW_FLOATING,
         overlay_topmost ? GLFW_TRUE : GLFW_FALSE);
 
@@ -1262,12 +1260,9 @@ static void apply_config_to_window(void) {
  * Detached Settings window placement and Z-order
  *
  * ImGui's default viewport placement puts a newly detached window at
- * main_pos + (60, 60), directly under the topmost overlay. Put it beside the
- * overlay inside the monitor work area instead. While Settings is open, the
- * main overlay is temporarily demoted from topmost and the normal Settings
- * window is kept above it. When Settings closes, the configured topmost state
- * is restored. This keeps the list from covering the controls without relying
- * on a second topmost viewport (which interfered with hover/click tracking).
+ * main_pos + (60, 60), directly under the overlay. Put it beside the overlay
+ * inside the monitor work area instead, and keep it above the list. Both
+ * windows follow the configured always-on-top state.
  * ======================================================================== */
 /* True when `window` is higher than `reference` in the current Z-order. */
 static bool overlay_window_is_above(HWND window, HWND reference) {
@@ -1299,7 +1294,7 @@ static void overlay_update_settings_window(void) {
         g_settings_hwnd_pending = NULL;
         g_settings_pending_frames = 0;
         if (was_open && g_config.always_on_top) {
-            /* Settings closed: restore the main overlay's configured topmost. */
+            /* Settings closed: keep the main overlay above other windows. */
             glfwSetWindowAttrib(g_window, GLFW_FLOATING, GLFW_TRUE);
             SetWindowPos(main_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1317,12 +1312,7 @@ static void overlay_update_settings_window(void) {
         if (++g_settings_pending_frames < 6) return;
     }
 
-    if (g_settings_hwnd_placed == NULL && g_config.always_on_top) {
-        /* Demote the list before raising the normal Settings window. */
-        glfwSetWindowAttrib(g_window, GLFW_FLOATING, GLFW_FALSE);
-        SetWindowPos(main_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
+    HWND settings_insert_after = g_config.always_on_top ? HWND_TOPMOST : HWND_TOP;
 
     RECT main_rect = {0}, settings_rect = {0};
     GetWindowRect(main_hwnd, &main_rect);
@@ -1377,7 +1367,7 @@ static void overlay_update_settings_window(void) {
         if (x < work.left) x = work.left;
 
         if (newly_created || x != settings_rect.left || y != settings_rect.top) {
-            SetWindowPos(settings_hwnd, HWND_TOP,
+            SetWindowPos(settings_hwnd, settings_insert_after,
                          x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         }
         g_settings_hwnd_placed = settings_hwnd;
@@ -1385,12 +1375,27 @@ static void overlay_update_settings_window(void) {
         g_settings_placed_y = y;
     }
 
-    /* Both windows are normal while Settings is open. If clicking the list
-     * raised it above Settings, bring Settings back to the front. Do not
-     * re-issue SetWindowPos when it is already above: redundant Z-order changes
-     * can interfere with hover and click tracking in the detached viewport. */
+    /* If clicking the list raised it above Settings, bring Settings back to
+     * the front. Skip the Z-order call when it is already above. */
     if (!overlay_window_is_above(settings_hwnd, main_hwnd)) {
-        SetWindowPos(settings_hwnd, HWND_TOP, 0, 0, 0, 0,
+        SetWindowPos(settings_hwnd, settings_insert_after, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/* Re-apply topmost after a font/style rebuild with a forced Z-order call. */
+static void overlay_reassert_topmost(void) {
+    if (!g_config.always_on_top || g_window == NULL) return;
+    HWND main_hwnd = glfwGetWin32Window(g_window);
+    if (main_hwnd == NULL) return;
+
+    glfwSetWindowAttrib(g_window, GLFW_FLOATING, GLFW_TRUE);
+    SetWindowPos(main_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    HWND settings_hwnd = overlay_find_settings_hwnd(main_hwnd);
+    if (settings_hwnd != NULL) {
+        SetWindowPos(settings_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
@@ -1491,7 +1496,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
     /* DPI changes arrive during glfwPollEvents. Rebuild before NewFrame so the
      * new atlas and scaled style are used by this very frame. */
-    if (overlay_handle_font_rebuilds()) {
+    bool fonts_rebuilt = overlay_handle_font_rebuilds();
+    if (fonts_rebuilt) {
         overlay_request_ui_frames(2);
     }
 
@@ -2650,9 +2656,8 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
                     LONG_PTR needed = exstyle | WS_EX_TOOLWINDOW;
                     needed &= ~WS_EX_APPWINDOW;
 
-                    /* Detached Settings stays normal while open; the main overlay
-                     * is temporarily demoted instead. */
-                    bool secondary_topmost = g_config.always_on_top && !g_settings_open;
+                    /* Detached Settings follows the same always-on-top setting. */
+                    bool secondary_topmost = g_config.always_on_top;
                     bool is_topmost = (exstyle & WS_EX_TOPMOST) != 0;
                     bool needs_z_update = (is_topmost != secondary_topmost);
 
@@ -2671,9 +2676,10 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
     }
 
     /* Place a newly created Settings viewport beside the list and keep it above
-     * the topmost overlay. Runs after ImGui has created/updated the platform
-     * window, so its real size and HWND are available. */
+     * the overlay. Runs after ImGui has created/updated the platform window,
+     * so its real size and HWND are available. */
     overlay_update_settings_window();
+    if (fonts_rebuilt) overlay_reassert_topmost();
 
     glfwSwapBuffers(g_window);
 
