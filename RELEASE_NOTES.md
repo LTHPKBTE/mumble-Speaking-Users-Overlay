@@ -1,21 +1,20 @@
-## Speaking Users Overlay v0.2.0
+## v0.2.1
 
 ### Changes
 
-- Active speakers now sort by most recent speech start (switching between talk, whisper, and shout keeps the same turn), followed by recently stopped and never-spoken users.
-- Raised tracked user limit from 64 to 1024.
-- Locally muted speakers now stay active and show as `Muted` (previously `Idle`) without fading out or timing out while speaking.
-- `Idle timeout (s)` now hides stopped speakers from view instead of deleting them.
-- Joining, syncing, or changing channels no longer triggers recent-speaker status or resets fade timers.
-- Hotkeys now require `Ctrl`, `Alt`, or `Shift` (excluding `Win`, `F12`, and duplicate bindings) and display registration status in `Settings`.
-- Unavailable or invalid startup hotkeys now open `Settings` and disable `Mouse passthrough` or hiding via `X` until fixed.
+- Reworked speaker ordering into a sticky visible roster: existing rows stay in place while outside speakers replace the least recently spoken row. Added `No reorder (fixed order)`.
+- Clicking or scrolling inside the overlay now freezes row order until the pointer moves away.
+- Switched to on-demand rendering and removed the FPS, VSync, refresh-rate, and FPS logging settings.
+- Added system font rendering with per-monitor DPI scaling; `Scale` now scales the entire UI rather than just text.
+- Added customizable `Status colors`, `Custom title`, and manual `Language` selection (`Auto`, `简体中文`, `English`) in `Settings`.
+- Shortened the Chinese muted label from `静音说话` to `静音`.
+- Reorganized `Settings` sections and refined overlay alignment and scrollbar styling.
 
 ### Fixes
 
-- Fixed nameless idle rows after timed-out users switched channels without speaking.
-- Fixed a stray scrollbar strip appearing on the right edge when the list wasn't scrollable.
-- Fixed `Mouse passthrough` not returning the list to the top after manual scrolling.
-- Fixed MSVC builds on legacy code pages (explicit UTF-8) and the standalone test exiting immediately on startup.
+- Fixed dragging `Scale` causing repeated font rebuilds on every intermediate step.
+- Fixed overlay width jumping when users changed speaking states.
+- Fixed extra transparent strips along the right and bottom edges of the overlay window.
 
 ### Installation
 
@@ -25,4 +24,4 @@ Windows only (other platforms untested).
 2. Open Mumble and go to `Settings` > `Plugins` > `Install Plugin`.
 3. Select `plugin.dll` and enable `Speaking Users Overlay`.
 
-Full changelog: https://github.com/LTHPKBTE/mumble-overlay-plugin/compare/v0.1.1...v0.2.0
+Full changelog: https://github.com/LTHPKBTE/mumble-overlay-plugin/compare/v0.2.0...v0.2.1

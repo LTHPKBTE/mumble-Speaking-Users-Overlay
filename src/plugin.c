@@ -274,7 +274,7 @@ mumble_version_t mumble_getVersion(void) {
     mumble_version_t v;
     v.major = 0;
     v.minor = 2;
-    v.patch = 0;
+    v.patch = 1;
     return v;
 }
 
