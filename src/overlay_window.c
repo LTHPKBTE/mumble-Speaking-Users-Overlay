@@ -64,6 +64,21 @@ void overlay_window_set_log_callback(overlay_log_fn fn) {
 static int g_lang_is_chinese = 0;
 
 static void detect_system_language(void) {
+#ifdef OVERLAY_STANDALONE_TEST
+    /* Test harness only: exercise both localization layouts on one desktop. */
+    char test_lang[16];
+    DWORD test_lang_len = GetEnvironmentVariableA("OVERLAY_TEST_LANGUAGE", test_lang, sizeof(test_lang));
+    if (test_lang_len > 0 && test_lang_len < sizeof(test_lang)) {
+        if (_stricmp(test_lang, "en") == 0) {
+            g_lang_is_chinese = 0;
+            return;
+        }
+        if (_stricmp(test_lang, "zh") == 0) {
+            g_lang_is_chinese = 1;
+            return;
+        }
+    }
+#endif
     LANGID langID = GetUserDefaultUILanguage();
     WORD primary  = PRIMARYLANGID(langID);
     g_lang_is_chinese = (primary == LANG_CHINESE
@@ -1604,16 +1619,22 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
         base_text_col.w = clamp01f(g_config.text_alpha);
         ImGui::PushStyleColor(ImGuiCol_Text, base_text_col); pushed_colors++;
 
+        /* Reserve the same status column width for every row regardless of
+         * its current state. Otherwise a longer label such as 静音说话 / Talking
+         * would widen the whole window only while that user is speaking. */
+        float status_col_w = 0.0f;
+        for (int state = 0; state <= 4; state++) {
+            float w = ImGui::CalcTextSize(ui_text_status(state)).x;
+            if (w > status_col_w) status_col_w = w;
+        }
+
         float max_w = 0.0f;
         for (int i = 0; i < display_count; i++) {
             char text_buf[256];
             int src = row_source[i];
             snprintf(text_buf, sizeof(text_buf), "  \xe2\x97\x8f  %s  ", names[src]);
             float w = ImGui::CalcTextSize(text_buf).x;
-
-            const char *status_text = ui_text_status(states[src]);
-            float st_w = ImGui::CalcTextSize(status_text).x;
-            float row_w = w + st_w + 30.0f; 
+            float row_w = w + status_col_w + 30.0f;
             if (row_w > max_w) max_w = row_w;
         }
 
@@ -1914,9 +1935,14 @@ bool overlay_window_frame(overlay_poll_speakers_fn poll, void *userdata) {
 
             if (ImGui::SliderFloat(LOC("缩放", "Scale"), &g_config.window_scale, 1.0f, 4.0f, "%.1f", ImGuiSliderFlags_None)) {
                 settings_changed = true;
-                /* Atlas/style rebuild runs between frames at the start of the
-                 * next overlay_window_frame(), never mid-frame. */
+            }
+            /* Keep the slider layout stable while dragging or typing a value.
+             * Rebuild the atlas and style once, between frames, after the edit
+             * is committed; rebuilding on every intermediate value would move
+             * the active slider under the pointer. */
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
                 g_font_rebuild_pending = true;
+                overlay_request_ui_frames(1);
             }
 
             if (ImGui::Checkbox(LOC("窗口置顶", "Always on top"), &g_config.always_on_top)) settings_changed = true;
